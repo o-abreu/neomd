@@ -1,5 +1,9 @@
 # Changelog
 
+# 2026-12-15
+
+- **Compose buffer shows `from:` first** — the `# [neomd: ...]` header block in the editor now starts with `from:`, then `to`, `cc`, `bcc`, `subject`, the same order as the pre-send screen (before, `from` sat between `bcc` and `subject`). Order is display-only: `ParseHeaders` and `stripPrelude` match each line independently, and `[attach]` lines are still inserted after `subject`. Applies to new mail, replies, forwards, and re-opening from pre-send/drafts. Where: `internal/editor/editor.go` (`Prelude`). Test: `TestPreludeFromFirst`.
+
 # 2026-12-09
 
 - **Fix: server search (`space /`) can be cancelled and times out after 30s instead of spinning forever** — searches for `exasol` / `exasol.com` sometimes ran for minutes with no result. The search passed no context, and go-imap v2's `Wait()` takes none, so a hung connection or a very slow server kept the spinner up indefinitely and held the connection lock. The search now runs with a 30s deadline (`imapSearchTimeout`). An outer `select` also covers waiting for the lock, and `withConnRetryable` closes the socket when the ctx ends (`closeOnDone`), so a stuck `Wait()` returns. The dead connection is then dropped (never retried) and the next operation reconnects. `SearchAllFolders` now returns the ctx error instead of silently skipping folders. Timeouts show as `Search error: timed out after 30s …`. Calls without a ctx (nil) behave as before. **`esc` or `ctrl+c` now cancels a running search** (status `Search cancelled`). While a search runs, `ctrl+c` cancels instead of quitting. Cancelling closes the in-flight connection, which reconnects on the next action. A late result from a cancelled or superseded search is dropped (`imapSearchSeq`). Where: `internal/ui/search.go` (`startIMAPSearch`, `cancelIMAPSearch`, `runIMAPSearch`), `internal/ui/model.go`, `internal/imap/client.go` (`closeOnDone`, `ctxErr`).

@@ -354,3 +354,21 @@ func TestCommand_QuotedEditorGoesThroughShell(t *testing.T) {
 		}
 	}
 }
+
+// TestPreludeFromFirst pins the header order: from leads (matching the
+// pre-send screen), then to, cc, bcc, subject.
+func TestPreludeFromFirst(t *testing.T) {
+	got := Prelude("a@x.com", "c@x.com", "b@x.com", "Me <me@x.com>", "Hi", "")
+	want := "# [neomd: from: Me <me@x.com>]\n" +
+		"# [neomd: to: a@x.com]\n" +
+		"# [neomd: cc: c@x.com]\n" +
+		"# [neomd: bcc: b@x.com]\n" +
+		"# [neomd: subject: Hi]\n\n"
+	if got != want {
+		t.Errorf("Prelude order:\ngot  %q\nwant %q", got, want)
+	}
+	// Without from, to stays first.
+	if got := Prelude("a@x.com", "", "", "", "Hi", ""); !strings.HasPrefix(got, "# [neomd: to: a@x.com]\n") {
+		t.Errorf("no-from prelude should start with to: %q", got)
+	}
+}

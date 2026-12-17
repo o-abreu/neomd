@@ -98,16 +98,19 @@ func View(content string) (*exec.Cmd, string, error) {
 // Prelude builds the header shown at the top of a new compose buffer.
 // cc, bcc, and from may be empty. If signature is non-empty it is appended
 // after a blank line separator.
+// From comes first (matching the pre-send screen); ParseHeaders is
+// order-independent, so the order only affects what the user sees.
 func Prelude(to, cc, bcc, from, subject, signature string) string {
-	s := fmt.Sprintf("# [neomd: to: %s]\n", to)
+	s := ""
+	if from != "" {
+		s += fmt.Sprintf("# [neomd: from: %s]\n", from)
+	}
+	s += fmt.Sprintf("# [neomd: to: %s]\n", to)
 	if cc != "" {
 		s += fmt.Sprintf("# [neomd: cc: %s]\n", cc)
 	}
 	if bcc != "" {
 		s += fmt.Sprintf("# [neomd: bcc: %s]\n", bcc)
-	}
-	if from != "" {
-		s += fmt.Sprintf("# [neomd: from: %s]\n", from)
 	}
 	s += fmt.Sprintf("# [neomd: subject: %s]\n\n", subject)
 	if signature != "" {
