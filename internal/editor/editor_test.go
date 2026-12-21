@@ -452,3 +452,41 @@ func TestReplyAndForwardPreludeWithBCC(t *testing.T) {
 		t.Errorf("ForwardPreludeWithBCC missing bcc line:\n%s", fwd)
 	}
 }
+
+func TestParseHeadersStrict_MisplacedHeaderBelowBody(t *testing.T) {
+	t.Run("header line below body is flagged and stripped to prevent leak", func(t *testing.T) {
+		raw := "# [neomd: to: alice@example.com]\n# [neomd: subject: Hi]\n\nHello Alice,\n\n# [neomd: bcc: secret@example.com]\n# [neomd: cc: boss@example.com]\n"
+		p := ParseHeadersStrict(raw)
+		if p.CC != "" || p.BCC != "" {
+			t.Errorf("misplaced headers must not be silently applied: cc=%q bcc=%q", p.CC, p.BCC)
+		}
+		if len(p.InvalidLines) != 2 {
+			t.Fatalf("InvalidLines = %+v, want 2 misplaced headers", p.InvalidLines)
+		}
+		if !strings.Contains(p.InvalidLines[0].Reason, "top of the file") {
+			t.Errorf("reason = %q, want mention of top of the file", p.InvalidLines[0].Reason)
+		}
+		if strings.Contains(p.Body, "secret@example.com") || strings.Contains(p.Body, "boss@example.com") {
+			t.Errorf("misplaced header leaked into body:\n%s", p.Body)
+		}
+		if !strings.Contains(p.Body, "Hello Alice,") {
+			t.Errorf("real body lost:\n%s", p.Body)
+		}
+	})
+
+	t.Run("quoted reply and fenced code block examples stay intact", func(t *testing.T) {
+		raw := "# [neomd: to: alice@example.com]\n# [neomd: subject: Docs]\n\n" +
+			"Quoted example:\n> # [neomd: bcc: quoted@example.com]\n\n" +
+			"```markdown\n# [neomd: cc: fenced@example.com]\n```\n\n" +
+			"~~~\n# [neomd: to: tilde@example.com]\n~~~\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 0 {
+			t.Fatalf("quoted/fenced lines must not be flagged: %+v", p.InvalidLines)
+		}
+		for _, want := range []string{"quoted@example.com", "fenced@example.com", "tilde@example.com"} {
+			if !strings.Contains(p.Body, want) {
+				t.Errorf("body lost %q:\n%s", want, p.Body)
+			}
+		}
+	})
+}

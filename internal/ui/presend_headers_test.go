@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sspaeti/neomd/internal/config"
@@ -257,5 +258,102 @@ func TestPresend_ConfigurableSendKey(t *testing.T) {
 	_, _, rcpt, _ := rec.snapshot()
 	if len(rcpt) != 1 || rcpt[0] != "alice@example.com" {
 		t.Errorf("RCPT = %v, want [alice@example.com]", rcpt)
+	}
+}
+
+func TestPresendValidation_MisplacedBccBelowBodyAndAIHandoffIntro(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "simon@ssp.sh", From: "Simon Späti <simon@ssp.sh>", SMTP: "127.0.0.1:1"},
+		},
+		Folders: config.FoldersConfig{Sent: "Sent", Drafts: "Drafts"},
+	}
+
+	t.Run("bcc header below body blocks send, send-later, and draft save without leaking", func(t *testing.T) {
+		m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+		raw := "# [neomd: to: alice@example.com]\n# [neomd: subject: Hi]\n\nHello Alice,\n\n# [neomd: bcc: secret@example.com]\n"
+		mm, _ := m.Update(parseEditorDone(raw, false, "", "", "", "", ""))
+		m = mm.(Model)
+		if m.state != statePresend || !m.isError {
+			t.Fatalf("expected error on pre-send: state=%v isError=%v status=%q", m.state, m.isError, m.status)
+		}
+		if strings.Contains(m.pendingSend.body, "secret@example.com") {
+			t.Fatalf("misplaced bcc leaked into body: %q", m.pendingSend.body)
+		}
+		// Send blocked.
+		mm, cmd := m.Update(pressEnter())
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend {
+			t.Fatal("send must be blocked when header is placed below body")
+		}
+		// Draft save (`d`) blocked while malformed/misplaced header lines exist so nothing is lost.
+		mm, cmd = m.Update(key("d"))
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend || !strings.Contains(m.status, "Cannot save draft") {
+			t.Fatalf("draft save should block with malformed header line: cmd=%v status=%q", cmd, m.status)
+		}
+		// Re-edit prelude moves the line into the top header block so user can fix/keep it.
+		if !strings.Contains(m.presendPrelude(m.pendingSend), "# [neomd: bcc: secret@example.com]\n") {
+			t.Errorf("re-edit prelude lost misplaced bcc line:\n%s", m.presendPrelude(m.pendingSend))
+		}
+	})
+
+	t.Run("AI handoff intro line above headers blocks send instead of leaking headers into body", func(t *testing.T) {
+		m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+		aiOut := "Here is the polished email:\n\n" +
+			"# [neomd: from: Simon Späti <simon@ssp.sh>]\n" +
+			"# [neomd: to: alice@example.com]\n" +
+			"# [neomd: bcc: secret@example.com]\n" +
+			"# [neomd: subject: Hi]\n\n" +
+			"Polished body.\n"
+		msg := parseEditorDone(aiOut, true, "alice@example.com", "", "secret@example.com", "Simon Späti <simon@ssp.sh>", "Hi")
+		if len(msg.invalidHeaders) == 0 {
+			t.Fatal("AI intro line above headers must flag misplaced headers instead of silently falling back")
+		}
+		mm, _ := m.Update(msg)
+		m = mm.(Model)
+		if strings.Contains(m.pendingSend.body, "[neomd:") {
+			t.Errorf("headers leaked into body after AI intro line:\n%s", m.pendingSend.body)
+		}
+		mm, cmd := m.Update(pressEnter())
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend {
+			t.Fatal("send must be blocked after AI placed intro line above headers")
+		}
+	})
+}
+
+func TestNeovimViewHeader_IncludesCCAndBCC(t *testing.T) {
+	date := time.Date(2026, time.December, 21, 16, 25, 9, 0, time.FixedZone("CET", 3600))
+	withAll := &imap.Email{
+		From:    "Simon Späti <simon@ssp.sh>",
+		To:      "Neomd Demo <neomd.demo@ssp.sh>",
+		CC:      "cc@example.com",
+		BCC:     "bcc@example.com",
+		Subject: "Test",
+		Date:    date,
+	}
+	got := neovimViewHeader(withAll)
+	for _, want := range []string{
+		"From:    Simon Späti <simon@ssp.sh>\n",
+		"To:      Neomd Demo <neomd.demo@ssp.sh>\n",
+		"Cc:      cc@example.com\n",
+		"Bcc:     bcc@example.com\n",
+		"Subject: Test\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("neovimViewHeader missing %q:\n%s", want, got)
+		}
+	}
+
+	withoutOptional := &imap.Email{
+		From:    "a@x.com",
+		To:      "b@x.com",
+		Subject: "Test",
+		Date:    date,
+	}
+	gotMin := neovimViewHeader(withoutOptional)
+	if strings.Contains(gotMin, "Cc:") || strings.Contains(gotMin, "Bcc:") {
+		t.Errorf("empty Cc/Bcc should be omitted:\n%s", gotMin)
 	}
 }

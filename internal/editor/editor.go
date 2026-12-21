@@ -218,6 +218,7 @@ func ParseHeadersStrict(raw string) ParsedHeaders {
 	var res ParsedHeaders
 	var kept []string
 	inHeader := true
+	inFence := false
 
 	joinAddr := func(cur, add string) string {
 		if add == "" {
@@ -230,11 +231,25 @@ func ParseHeadersStrict(raw string) ParsedHeaders {
 	}
 
 	for _, line := range lines {
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
 		if !inHeader {
+			// Track fenced code blocks and skip quoted replies so examples of
+			// `# [neomd: ...]` inside code or quotes stay intact in the body.
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				inFence = !inFence
+				kept = append(kept, line)
+				continue
+			}
+			if !inFence && !strings.HasPrefix(trimmed, ">") && isNeomdHeaderAttempt(trimmed) {
+				res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+					Line:   trimmed,
+					Reason: "header must be at the top of the file (move above the body)",
+				})
+				continue
+			}
 			kept = append(kept, line)
 			continue
 		}
-		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
 		if trimmed == "" {
 			kept = append(kept, line)
 			continue

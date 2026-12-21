@@ -1394,8 +1394,11 @@ func (m Model) sendEmailCmd(smtpAcct config.AccountConfig, from, to, cc, bcc, su
 		// cli can be nil when every configured account has imap_disabled = true
 		// (send-only setups) — in that case there is no IMAP target for the
 		// Sent copy, so we skip silently.
+		// Include Bcc only in the Sent archive copy (never in raw sent via SMTP)
+		// so the sender can see who was BCC'd when viewing the sent email.
 		if cli != nil {
-			if saveErr := cli.SaveSent(nil, sentFolder, raw); saveErr != nil {
+			sentRaw := smtp.WithBCCHeader(raw, bcc)
+			if saveErr := cli.SaveSent(nil, sentFolder, sentRaw); saveErr != nil {
 				return sendDoneMsg{warning: "Sent, but failed to save to Sent folder: " + saveErr.Error(), replyToUID: replyToUID, replyToFolder: replyToFolder}
 			}
 		}
@@ -6132,6 +6135,26 @@ func extractWebVersionURL(body string) string {
 	return ""
 }
 
+// neovimViewHeader formats the metadata block shown at the top of `nvim -R`
+// when opening an email read-only (`e` in the reader), matching renderEmailHeader
+// by including Cc and Bcc whenever present.
+func neovimViewHeader(e *imap.Email) string {
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString(fmt.Sprintf("From:    %s\n", e.From))
+	b.WriteString(fmt.Sprintf("To:      %s\n", e.To))
+	if e.CC != "" {
+		b.WriteString(fmt.Sprintf("Cc:      %s\n", e.CC))
+	}
+	if e.BCC != "" {
+		b.WriteString(fmt.Sprintf("Bcc:     %s\n", e.BCC))
+	}
+	b.WriteString(fmt.Sprintf("Subject: %s\n", e.Subject))
+	b.WriteString(fmt.Sprintf("Date:    %s\n", e.Date.Format("Mon, 02 Jan 2006 15:04:05 -0700")))
+	b.WriteString("---\n\n")
+	return b.String()
+}
+
 // openInNeovim opens the current email's markdown body in nvim -R (read-only)
 // so the user can search, copy, and navigate with full vim motions.
 func (m Model) openInNeovim() (tea.Model, tea.Cmd) {
@@ -6140,9 +6163,7 @@ func (m Model) openInNeovim() (tea.Model, tea.Cmd) {
 	}
 
 	// Build a header block so the file is self-contained in neovim.
-	e := m.openEmail
-	header := fmt.Sprintf("---\nFrom:    %s\nTo:      %s\nSubject: %s\nDate:    %s\n---\n\n",
-		e.From, e.To, e.Subject, e.Date.Format("Mon, 02 Jan 2006 15:04:05 -0700"))
+	header := neovimViewHeader(m.openEmail)
 
 	cmd, tmpPath, err := editor.View(header + m.openBody)
 	if err != nil {
@@ -6533,7 +6554,13 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.aiPromptActive = true
 		return m, nil
 	case "d":
-		// Save to Drafts without sending.
+		// Save to Drafts without sending. Block if malformed `# [neomd:...`
+		// header lines exist so their text cannot be silently dropped on save.
+		if len(ps.invalidHeaders) > 0 {
+			m.status = "Cannot save draft: fix malformed header(s) first (press e) so nothing is lost"
+			m.isError = true
+			return m, nil
+		}
 		return m, m.saveDraftCmd(m.presendIMAPClient(), m.presendFrom(), ps.to, ps.cc, ps.bcc, ps.subject, ps.body, m.attachments)
 	case "l":
 		// Send later: prompt for a delivery time. The message is queued in

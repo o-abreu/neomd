@@ -329,6 +329,27 @@ func BuildDraftMessage(from, to, cc, bcc, subject, markdownBody string, attachme
 	return buildMessageWithBCC(from, to, cc, bcc, subject, markdownBody, "", attachments, "", "")
 }
 
+// WithBCCHeader returns a fresh copy of raw with a sanitized Bcc header added
+// to the header block. Intended ONLY for archiving the user's own Sent-folder
+// copy after SMTP delivery has already succeeded with the Bcc-free wire bytes;
+// never pass the returned bytes to SendRaw.
+func WithBCCHeader(raw []byte, bcc string) []byte {
+	bcc = strings.TrimSpace(sanitizeHeaderValue(bcc))
+	if bcc == "" {
+		return raw
+	}
+	sep := bytes.Index(raw, []byte("\r\n\r\n"))
+	if sep < 0 {
+		return raw
+	}
+	line := "\r\nBcc: " + encodeAddressNames(bcc)
+	out := make([]byte, 0, len(raw)+len(line))
+	out = append(out, raw[:sep]...)
+	out = append(out, line...)
+	out = append(out, raw[sep:]...)
+	return out
+}
+
 // BuildReactionMessage constructs a minimal reaction email with threading headers.
 // Used for emoji reactions sent as replies to emails.
 // markdownBody is converted to both plain text and HTML (multipart/alternative).

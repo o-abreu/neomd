@@ -214,14 +214,20 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   clearing `# [neomd: cc: ...]` or `# [neomd: bcc: ...]` clears the field;
   `auto_bcc` is pre-populated into the initial compose/reply/forward prelude so
   deleting it omits `auto_bcc` for that email; replies and forwards honor added
-  `cc:`/`bcc:`. Only the leading header block is scanned (body code blocks are
-  untouched). Malformed `# [neomd:...` lines, invalid recipient addresses, empty
-  `To:`, or an unrecognized edited `From:` highlight in red on pre-send and block
-  sending and send-later (`l`) without discarding the draft; `e` re-injects any
-  malformed header lines and invalid `From:` verbatim so the user can fix them
-  (`presendPrelude`). AI handoff (`i`) still falls back to previous headers only
-  when the AI stripped every `# [neomd:...` line. Tests: `TestParseHeadersStrict`,
+  `cc:`/`bcc:`. Only the leading header block sets fields, AND any `# [neomd:...`
+  line appearing below the body outside fenced code blocks and `>` quotes is
+  flagged as an invalid header and stripped from `Body` (prevents a misplaced
+  `bcc:` or an AI intro line above headers from leaking into the body). Malformed
+  or misplaced `# [neomd:...` lines, invalid recipient addresses, empty `To:`, or
+  an unrecognized edited `From:` highlight in red on pre-send and block sending
+  and send-later (`l`) without discarding the draft (`d` also blocks when
+  malformed header lines exist so nothing is dropped); `e` re-injects any
+  malformed/misplaced header lines and invalid `From:` verbatim at the top so the
+  user can fix them (`presendPrelude`). AI handoff (`i`) still falls back to
+  previous headers only when the AI stripped every `# [neomd:...` line. Tests:
+  `TestParseHeadersStrict`, `TestParseHeadersStrict_MisplacedHeaderBelowBody`,
   `TestValidateAddressField`, `TestPresendValidation_BlocksSendAndPreservesDraftForReEdit`,
+  `TestPresendValidation_MisplacedBccBelowBodyAndAIHandoffIntro`,
   `TestEditorHeaderEdits_DeleteCCAndAutoBCC`, `TestAIHandoff_FallbackWhenHeadersStripped`,
   `TestHardening_Workflow_EditorHeaderEditsAndValidation`.
 - **Configurable pre-send send key (`[ui].send_key`)** — defaults to `"enter"`
@@ -248,9 +254,15 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   shared with the dotfiles `<leader>a` helper); the next yazi launch gets it as its
   start directory. Only for `yazi` (not a custom `$NEOMD_FILE_PICKER`); a missing folder
   falls back to the default. Test: `TestAttachLastDir_RoundTrip`.
-- **BCC privacy** — Bcc is excluded from message headers but included in SMTP `RCPT TO`;
-  comma-separated recipients are split into individual RCPT commands; `auto_bcc` is
-  deduped and visible (never silent). Test: `TestCollectRcptTo`.
+- **BCC privacy & Sent archive** — Bcc is excluded from SMTP wire message headers
+  but included in SMTP `RCPT TO`; comma-separated recipients are split into
+  individual RCPT commands; `auto_bcc` is deduped and visible (never silent).
+  ONLY after `smtp.SendRaw` succeeds with the Bcc-free wire bytes, `sendEmailCmd`
+  archives the Sent-folder copy via `smtp.WithBCCHeader(raw, bcc)` (immutable copy,
+  CRLF-sanitized) so `reader.go` and `openInNeovim()` (`neovimViewHeader`) show
+  both `Cc:` and `Bcc:` on sent mail. Tests: `TestCollectRcptTo`,
+  `TestHardening_WithBCCHeader_PreservesWireBytesAndSanitizes`,
+  `TestNeovimViewHeader_IncludesCCAndBCC`.
 - **RFC compliance** — Message-ID uses the sender's domain (never `@neomd`/`@localhost`);
   quoted-printable encodes trailing whitespace before CRLF (`=20`) so Markdown two-space
   hard breaks survive SMTP relays; text/plain part comes before text/html.
