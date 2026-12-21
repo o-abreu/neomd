@@ -73,6 +73,10 @@ What it pins (all byte-exact, not substring checks):
   arrives with To/Cc/Bcc routing, umlaut subject, literal-markdown plain part,
   rendered HTML (bold/link/callout), text sig in both parts, HTML sig in HTML
   only, attachment bytes identical, and no internal marker delivered.
+  `TestHardening_Workflow_EditorHeaderEditsAndValidation`: reply-all pre-populates
+  `auto_bcc` into the prelude; deleting `cc:`/`bcc:` in the editor omits them
+  from headers and RCPT TO; malformed `# [neomd: ...]` lines block send until
+  fixed and never leak into delivered mail.
 - **`internal/ui/send_hardening_test.go`** — RCPT TO is complete (To+Cc+Bcc), deduped,
   bare addresses only, and unchanged by contact-name decoration; messy input
   (double/trailing commas, whitespace) never yields empty or malformed RCPT
@@ -203,6 +207,29 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   attachments (re-injected as `# [attach]` lines — editor body is source of truth),
   Bcc, selected From, and reply tracking (see above). History: CHANGELOG 2026-04-08,
   2026-05-06, 2026-07-02, 2026-07-09 — this area regresses easily.
+- **Editor header block is the source of truth + strict pre-send validation** —
+  `editor.ParseHeadersStrict` (`internal/editor/editor.go`) + `parseEditorDone` /
+  `validatePendingSend` (`internal/ui/validate.go`) handle every editor exit
+  (compose, reply, forward, draft, re-edit, spell-check, AI handoff). Deleting or
+  clearing `# [neomd: cc: ...]` or `# [neomd: bcc: ...]` clears the field;
+  `auto_bcc` is pre-populated into the initial compose/reply/forward prelude so
+  deleting it omits `auto_bcc` for that email; replies and forwards honor added
+  `cc:`/`bcc:`. Only the leading header block is scanned (body code blocks are
+  untouched). Malformed `# [neomd:...` lines, invalid recipient addresses, empty
+  `To:`, or an unrecognized edited `From:` highlight in red on pre-send and block
+  sending and send-later (`l`) without discarding the draft; `e` re-injects any
+  malformed header lines and invalid `From:` verbatim so the user can fix them
+  (`presendPrelude`). AI handoff (`i`) still falls back to previous headers only
+  when the AI stripped every `# [neomd:...` line. Tests: `TestParseHeadersStrict`,
+  `TestValidateAddressField`, `TestPresendValidation_BlocksSendAndPreservesDraftForReEdit`,
+  `TestEditorHeaderEdits_DeleteCCAndAutoBCC`, `TestAIHandoff_FallbackWhenHeadersStripped`,
+  `TestHardening_Workflow_EditorHeaderEditsAndValidation`.
+- **Configurable pre-send send key (`[ui].send_key`)** — defaults to `"enter"`
+  (`UIConfig.SendKeyOrDefault`, `validateSendKey` in `internal/config/config.go`;
+  checked in `updatePresend`/`viewPresend`). `"ctrl+enter"` is rejected at config
+  load (unsupported by Bubble Tea v1) with a message suggesting `"alt+enter"`;
+  conflicting pre-send bindings are also rejected. Tests: `TestValidateSendKey`,
+  `TestLoad_SendKey`, `TestPresend_ConfigurableSendKey`.
 - **MIME structure by content** (`BuildMessage` in `internal/smtp/sender.go`):
   no attachments → `multipart/alternative`; file attachments → `mixed > alternative`;
   inline images → `related > (alternative + image parts with Content-ID)`; both →

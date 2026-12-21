@@ -231,6 +231,7 @@ type (
 	}
 	editorDoneMsg struct {
 		to, cc, bcc, from, subject, body string
+		invalidHeaders                   []editor.InvalidHeaderLine
 		err                              error
 		// aborted is true when the file was unchanged (ZQ / :q! / ZZ without
 		// edits). body then carries the raw file content so the editor can be
@@ -546,6 +547,12 @@ func (m Model) writeDebugReport() tea.Cmd {
 // pendingSendData holds a composed message waiting in the pre-send review screen.
 type pendingSendData struct {
 	to, cc, bcc, subject, body string
+	// invalidHeaders holds malformed/unknown `# [neomd:...` lines from the
+	// editor so pre-send flags them in red and `e` re-injects them for editing.
+	invalidHeaders []editor.InvalidHeaderLine
+	// invalidFrom holds an edited `# [neomd: from: ...]` value that matched no
+	// configured account or [[senders]] alias; cleared on ctrl+f or editor fix.
+	invalidFrom string
 	// replyToUID/replyToFolder track the original email when this is a reply,
 	// so we can set \Answered after sending. Zero means not a reply.
 	replyToUID     uint32
@@ -1072,10 +1079,41 @@ func (m Model) presendIMAPClient() *imap.Client {
 	return m.sentDraftsIMAPClient()
 }
 
-func (m *Model) applyEditedFrom(from string) {
+// applyEditedFrom selects the configured identity matching from. Returns ""
+// when from is empty (keep current selection) or matches a configured account
+// or [[senders]] alias; returns the unrecognized from string otherwise so
+// pre-send can flag it in red instead of silently sending from another account.
+func (m *Model) applyEditedFrom(from string) string {
+	from = strings.TrimSpace(from)
+	if from == "" {
+		return ""
+	}
 	if idx := m.matchFromAddress(from); idx >= 0 {
 		m.presendFromI = idx
+		return ""
 	}
+	return from
+}
+
+// sendKey returns the configured pre-send send key (default "enter").
+func (m Model) sendKey() string {
+	if m.cfg == nil {
+		return "enter"
+	}
+	return m.cfg.UI.SendKeyOrDefault()
+}
+
+// presendPrelude builds the editor header block for re-opening an existing
+// pendingSend (e / s / i), preserving any invalid From or malformed header
+// lines so the user can fix them in $EDITOR without losing text.
+func (m Model) presendPrelude(ps *pendingSendData) string {
+	from := m.presendFrom()
+	if ps.invalidFrom != "" {
+		from = ps.invalidFrom
+	}
+	prelude := editor.Prelude(ps.to, ps.cc, ps.bcc, from, ps.subject, "")
+	prelude = injectInvalidHeadersIntoPrelude(prelude, ps.invalidHeaders)
+	return injectAttachmentsIntoPrelude(prelude, m.attachments)
 }
 
 // imapCli returns the IMAP client for the active account, falling back to
@@ -3950,15 +3988,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// spell-check, AI handoff, continueDraft) re-injects existing attachments
 		// as [attach] lines via appendAttachments, so a replace here is correct —
 		// append would duplicate them.
+		parsed := editor.ParseHeadersStrict(msg.body)
+		invalidHeaders := msg.invalidHeaders
+		if len(invalidHeaders) == 0 && len(parsed.InvalidLines) > 0 {
+			invalidHeaders = parsed.InvalidLines
+		}
 		inlineAttach, cleanBody := extractInlineAttachments(stripPrelude(msg.body))
 		validAttach, skippedAttach := filterValidAttachments(inlineAttach)
 		m.attachments = validAttach
-		m.applyEditedFrom(msg.from)
+		invalidFrom := m.applyEditedFrom(msg.from)
 
 		// Go to pre-send review instead of sending immediately.
+		// auto_bcc was already pre-populated into the initial compose/reply/forward
+		// prelude, so deleting the `# [neomd: bcc: ...]` line in the editor omits
+		// it for this email instead of silently re-adding it here.
 		m.pendingSend = &pendingSendData{
-			to: msg.to, cc: msg.cc, bcc: mergeAutoBCC(msg.bcc, m.cfg.AutoBCC),
+			to: msg.to, cc: msg.cc, bcc: msg.bcc,
 			subject: msg.subject, body: cleanBody,
+			invalidHeaders: invalidHeaders,
+			invalidFrom:    invalidFrom,
 		}
 		// Track original email for \Answered flag (replies only, not forwards/new).
 		if m.openEmail != nil && isReply {
@@ -3976,7 +4024,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.state = statePresend
-		if len(skippedAttach) > 0 {
+		if v := m.validatePendingSend(m.pendingSend); v.HasErrors() {
+			m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+			m.isError = true
+		} else if len(skippedAttach) > 0 {
 			m.status = fmt.Sprintf("⚠ Skipped %d invalid attachment path(s) (not a regular file): %s", len(skippedAttach), strings.Join(skippedAttach, ", "))
 			m.isError = true
 		} else {
@@ -6219,23 +6270,7 @@ func (m Model) continueDraft() (tea.Model, tea.Cmd) {
 		if string(raw) == prelude+body {
 			return editorDoneMsg{aborted: true, body: string(raw)}
 		}
-		pto, pcc, pbcc, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = to
-		}
-		if pcc == "" {
-			pcc = cc
-		}
-		if pbcc == "" {
-			pbcc = bcc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: pbcc, from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, to, cc, bcc, m.presendFrom(), subject)
 	})
 }
 
@@ -6313,6 +6348,13 @@ func (m Model) updateCompose(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.compose.fromPresend = false
 			m.compose.extraVisible = false
 			m.state = statePresend
+			if v := m.validatePendingSend(m.pendingSend); v.HasErrors() {
+				m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+				m.isError = true
+			} else {
+				m.status = ""
+				m.isError = false
+			}
 			return m, nil
 		}
 		return m.launchEditorCmd()
@@ -6395,8 +6437,12 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.sendLaterInput, cmd = m.sendLaterInput.Update(msg)
 		return m, cmd
 	}
-	switch msg.String() {
-	case "enter":
+	if msg.String() == m.sendKey() {
+		if v := m.validatePendingSend(ps); v.HasErrors() {
+			m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+			m.isError = true
+			return m, nil
+		}
 		m.loading = true
 		m.state = stateInbox
 		from := m.presendFrom()
@@ -6421,8 +6467,25 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		_, sigBody := markHTMLSignaturePosition(ps.body)
 		return m, tea.Batch(m.spinner.Tick, m.sendEmailCmd(smtpAcct, from, ps.to, ps.cc, ps.bcc, ps.subject, sigBody, attachments, includeHTMLSig, replyUID, replyFolder, ps.replyToAccount, ps.inReplyTo, ps.references))
+	}
+	switch msg.String() {
 	case "ctrl+f":
 		froms := m.presendFroms()
+		if ps.invalidFrom != "" {
+			// Clear unrecognized From back to a valid configured identity.
+			ps.invalidFrom = ""
+			if len(froms) > 1 {
+				m.presendFromI = (m.presendFromI + 1) % len(froms)
+			}
+			if v := m.validatePendingSend(ps); v.HasErrors() {
+				m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+				m.isError = true
+			} else {
+				m.status = ""
+				m.isError = false
+			}
+			return m, nil
+		}
 		if len(froms) <= 1 {
 			m.status = "Only one From address configured. Add another account or [[senders]] alias to cycle."
 			return m, nil
@@ -6437,7 +6500,8 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "e":
-		// Re-open the editor with the current body for further edits.
+		// Re-open the editor with the current body for further edits
+		// (preserving any invalid From or malformed header lines to fix).
 		m.state = stateCompose
 		m.pendingSend = nil
 		m.compose.to.SetValue(ps.to)
@@ -6447,7 +6511,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if ps.cc != "" || ps.bcc != "" {
 			m.compose.extraVisible = true
 		}
-		return m.launchEditorWithBodyCmd(ps.to, ps.cc, ps.bcc, ps.subject, ps.body)
+		return m.launchEditorContentCmd(m.presendPrelude(ps)+ps.body, ps.to, ps.cc, ps.bcc, ps.subject)
 	case "s":
 		// Open in nvim with spell checking, cursor on first error.
 		return m.launchSpellCheckCmd(ps)
@@ -6474,6 +6538,11 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		// Send later: prompt for a delivery time. The message is queued in
 		// the Scheduled folder and delivered by the headless daemon.
+		if v := m.validatePendingSend(ps); v.HasErrors() {
+			m.status = "Cannot schedule: " + v.Summary() + " · press e to edit"
+			m.isError = true
+			return m, nil
+		}
 		if m.cfg.ListmonkEnabled() && len(listmonk.ResolveListIDs(m.listmonkTriggers(), ps.to)) > 0 {
 			m.status = "Send later is not available for Listmonk campaigns — Listmonk already schedules with its own delay."
 			m.isError = true
@@ -6522,8 +6591,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // enabled and the cursor positioned on the first misspelled word.
 // On return, the (possibly corrected) body replaces the pre-send body.
 func (m Model) launchSpellCheckCmd(ps *pendingSendData) (tea.Model, tea.Cmd) {
-	prelude := injectAttachmentsIntoPrelude(editor.Prelude(ps.to, ps.cc, ps.bcc, m.presendFrom(), ps.subject, ""), m.attachments)
-	content := prelude + ps.body
+	content := m.presendPrelude(ps) + ps.body
 
 	f, err := os.CreateTemp(neomdTempDir(), "neomd-*.md")
 	if err != nil {
@@ -6554,23 +6622,7 @@ func (m Model) launchSpellCheckCmd(ps *pendingSendData) (tea.Model, tea.Cmd) {
 		if readErr != nil {
 			return editorDoneMsg{err: readErr}
 		}
-		pto, pcc, pbcc, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = ps.to
-		}
-		if pcc == "" {
-			pcc = ps.cc
-		}
-		if pbcc == "" {
-			pbcc = ps.bcc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = ps.subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: pbcc, from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, ps.to, ps.cc, ps.bcc, m.presendFrom(), ps.subject)
 	})
 }
 
@@ -6586,8 +6638,7 @@ func (m Model) launchSpellCheckCmd(ps *pendingSendData) (tea.Model, tea.Cmd) {
 // prompt = "fix grammar" the spawn becomes `claude -p "fix grammar" <file>`.
 // Empty prompt → no substitution → interactive mode (current behaviour).
 func (m Model) launchAIHandoffCmd(ps *pendingSendData, prompt string) (tea.Model, tea.Cmd) {
-	prelude := injectAttachmentsIntoPrelude(editor.Prelude(ps.to, ps.cc, ps.bcc, m.presendFrom(), ps.subject, ""), m.attachments)
-	content := prelude + ps.body
+	content := m.presendPrelude(ps) + ps.body
 
 	f, err := os.CreateTemp(neomdTempDir(), "neomd-ai-*.md")
 	if err != nil {
@@ -6642,23 +6693,11 @@ func (m Model) launchAIHandoffCmd(ps *pendingSendData, prompt string) (tea.Model
 			}
 			return editorDoneMsg{err: err}
 		}
-		pto, pcc, pbcc, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = ps.to
+		from := m.presendFrom()
+		if ps.invalidFrom != "" {
+			from = ps.invalidFrom
 		}
-		if pcc == "" {
-			pcc = ps.cc
-		}
-		if pbcc == "" {
-			pbcc = ps.bcc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = ps.subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: pbcc, from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), true, ps.to, ps.cc, ps.bcc, from, ps.subject)
 	})
 }
 
@@ -6738,7 +6777,7 @@ func (m Model) launchEditorCmd() (tea.Model, tea.Cmd) {
 	m.requeue = requeueRef{}
 	to := m.compose.to.Value()
 	cc := m.compose.cc.Value()
-	bcc := m.compose.bcc.Value()
+	bcc := mergeAutoBCC(m.compose.bcc.Value(), m.cfg.AutoBCC)
 	subject := m.compose.subject.Value()
 	// Consume any mailto body (pre-filled from --mailto flag).
 	mailtoBody := m.mailtoBody
@@ -6790,23 +6829,7 @@ func (m Model) launchEditorCmd() (tea.Model, tea.Cmd) {
 		if string(raw) == prelude {
 			return editorDoneMsg{aborted: true, body: string(raw)}
 		}
-		pto, pcc, pbcc, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = to
-		}
-		if pcc == "" {
-			pcc = cc
-		}
-		if pbcc == "" {
-			pbcc = bcc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: pbcc, from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, to, cc, bcc, m.presendFrom(), subject)
 	})
 }
 
@@ -6855,23 +6878,7 @@ func (m Model) launchEditorContentCmd(content, to, cc, bcc, subject string) (tea
 		if string(raw) == content {
 			return editorDoneMsg{aborted: true, body: string(raw)}
 		}
-		pto, pcc, pbcc, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = to
-		}
-		if pcc == "" {
-			pcc = cc
-		}
-		if pbcc == "" {
-			pbcc = bcc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: pbcc, from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, to, cc, bcc, m.presendFrom(), subject)
 	})
 }
 
@@ -6952,7 +6959,8 @@ func (m Model) launchForwardCmd() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	subject := e.Subject
-	prelude := editor.ForwardPrelude(subject, m.presendFrom(), e.From, e.Date.Format("Mon, 02 Jan 2006 15:04:05 -0700"), e.To, m.quotedBody())
+	bcc := mergeAutoBCC("", m.cfg.AutoBCC)
+	prelude := editor.ForwardPreludeWithBCC(bcc, subject, m.presendFrom(), e.From, e.Date.Format("Mon, 02 Jan 2006 15:04:05 -0700"), e.To, m.quotedBody())
 
 	f, err := os.CreateTemp(neomdTempDir(), "neomd-*.md")
 	if err != nil {
@@ -6979,18 +6987,7 @@ func (m Model) launchForwardCmd() (tea.Model, tea.Cmd) {
 		if string(raw) == prelude {
 			return editorDoneMsg{aborted: true, body: string(raw)}
 		}
-		pto, _, _, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			if !strings.HasPrefix(strings.ToLower(subject), "fwd:") {
-				psubject = "Fwd: " + subject
-			} else {
-				psubject = subject
-			}
-		}
-		return editorDoneMsg{to: pto, cc: "", bcc: "", from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, "", "", bcc, m.presendFrom(), subject)
 	})
 }
 
@@ -7023,7 +7020,8 @@ func (m Model) launchReplyWithCC(extraCC string, replyAll bool) (tea.Model, tea.
 		}
 	}
 
-	prelude := editor.ReplyPrelude(to, cc, subject, m.presendFrom(), e.From, e.Date.Local(), m.quotedBody())
+	bcc := mergeAutoBCC("", m.cfg.AutoBCC)
+	prelude := editor.ReplyPreludeWithBCC(to, cc, bcc, subject, m.presendFrom(), e.From, e.Date.Local(), m.quotedBody())
 
 	m.pendingIsReply = true
 	m.requeue = requeueRef{}
@@ -7052,20 +7050,7 @@ func (m Model) launchReplyWithCC(extraCC string, replyAll bool) (tea.Model, tea.
 		if string(raw) == prelude {
 			return editorDoneMsg{aborted: true, body: string(raw)}
 		}
-		pto, pcc, _, pfrom, psubject, _ := editor.ParseHeaders(string(raw))
-		if pto == "" {
-			pto = to
-		}
-		if pcc == "" {
-			pcc = cc
-		}
-		if pfrom == "" {
-			pfrom = m.presendFrom()
-		}
-		if psubject == "" {
-			psubject = subject
-		}
-		return editorDoneMsg{to: pto, cc: pcc, bcc: "", from: pfrom, subject: psubject, body: string(raw)}
+		return parseEditorDone(string(raw), false, to, cc, bcc, m.presendFrom(), subject)
 	})
 }
 
@@ -7328,29 +7313,19 @@ var imageExts = map[string]bool{
 	".gif": true, ".webp": true, ".svg": true,
 }
 
-// stripPrelude removes the # [neomd: to/cc/bcc/subject: ...] header lines that
+// stripPrelude removes the leading # [neomd: ...] header block (both valid
+// headers and any malformed header attempts recorded in InvalidLines) that
 // Prelude() and ReplyPrelude() prepend to compose temp files as editor hints.
 // These must not appear in sent mail — they're stripped here before the body
 // reaches smtp.BuildMessage.
 func stripPrelude(body string) string {
-	lines := strings.Split(body, "\n")
-	var kept []string
-	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "# [neomd: to:") ||
-			strings.HasPrefix(t, "# [neomd: cc:") ||
-			strings.HasPrefix(t, "# [neomd: bcc:") ||
-			strings.HasPrefix(t, "# [neomd: from:") ||
-			strings.HasPrefix(t, "# [neomd: subject:") {
-			continue
-		}
-		kept = append(kept, line)
-	}
+	stripped := editor.ParseHeadersStrict(body).Body
+	lines := strings.Split(stripped, "\n")
 	// Drop leading blank lines left after removing the header block.
-	for len(kept) > 0 && strings.TrimSpace(kept[0]) == "" {
-		kept = kept[1:]
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
 	}
-	return strings.Join(kept, "\n")
+	return strings.Join(lines, "\n")
 }
 
 // injectAttachmentsIntoPrelude inserts # [attach] /path lines into an existing
@@ -7583,20 +7558,47 @@ func (m Model) viewPresend() string {
 		b.WriteString(styleSeparator.Render(strings.Repeat("─", m.width)) + "\n\n")
 	}
 
+	v := m.validatePendingSend(ps)
 	lbl := styleInputLabel.Render
-	fromLine := m.presendFrom()
-	if len(m.presendFroms()) > 1 {
-		fromLine += styleHelp.Render("  (ctrl+f to cycle)")
+	errLbl := styleError.Width(composeLabelWidth).Render
+
+	if v.FromErr != "" {
+		b.WriteString(errLbl("From:") + " " + styleError.Render(ps.invalidFrom+"  ⚠ "+v.FromErr) + "\n")
+	} else {
+		fromLine := m.presendFrom()
+		if len(m.presendFroms()) > 1 {
+			fromLine += styleHelp.Render("  (ctrl+f to cycle)")
+		}
+		b.WriteString(lbl("From:") + " " + fromLine + "\n")
 	}
-	b.WriteString(lbl("From:") + " " + fromLine + "\n")
-	b.WriteString(lbl("To:") + "  " + ps.to + "\n")
-	if ps.cc != "" {
+
+	if v.ToErr != "" {
+		toVal := ps.to
+		if strings.TrimSpace(toVal) == "" {
+			toVal = "(empty)"
+		}
+		b.WriteString(errLbl("To:") + "  " + styleError.Render(toVal+"  ⚠ "+v.ToErr) + "\n")
+	} else {
+		b.WriteString(lbl("To:") + "  " + ps.to + "\n")
+	}
+
+	if v.CCErr != "" {
+		b.WriteString(errLbl("Cc:") + "  " + styleError.Render(ps.cc+"  ⚠ "+v.CCErr) + "\n")
+	} else if ps.cc != "" {
 		b.WriteString(lbl("Cc:") + "  " + ps.cc + "\n")
 	}
-	if ps.bcc != "" {
+
+	if v.BCCErr != "" {
+		b.WriteString(errLbl("Bcc:") + " " + styleError.Render(ps.bcc+"  ⚠ "+v.BCCErr) + "\n")
+	} else if ps.bcc != "" {
 		b.WriteString(lbl("Bcc:") + " " + ps.bcc + "\n")
 	}
+
 	b.WriteString(lbl("Subject:") + " " + ps.subject + "\n")
+
+	for _, herr := range v.HeaderErrs {
+		b.WriteString(styleError.Render("  ⚠ Invalid header: "+herr) + "\n")
+	}
 
 	// Show first 3 non-empty lines of body as a preview (skip [attach] lines already extracted)
 	preview := 0
@@ -7619,6 +7621,7 @@ func (m Model) viewPresend() string {
 		}
 		b.WriteString("\n")
 	}
+	sendKey := m.sendKey()
 	if m.aiPromptActive {
 		// One-line instruction prompt active — replaces the help footer
 		// until the user submits (Enter) or cancels (Esc).
@@ -7628,15 +7631,17 @@ func (m Model) viewPresend() string {
 			styleHelp.Render("  · enter schedule · esc cancel"))
 	} else if m.status != "" {
 		b.WriteString(statusBar(m.status, m.isError))
+	} else if v.HasErrors() {
+		b.WriteString(statusBar("Cannot send: fix header error(s) above · e edit · ctrl+b cc/bcc · d draft · esc discard", true))
 	} else {
 		if isListmonk {
-			b.WriteString(styleHelp.Render("  enter schedule campaign · e edit · p preview · ctrl+f from · d draft · esc cancel · x discard"))
+			b.WriteString(styleHelp.Render(fmt.Sprintf("  %s schedule campaign · e edit · p preview · ctrl+f from · d draft · esc cancel · x discard", sendKey)))
 		} else {
 			aiHint := ""
 			if strings.TrimSpace(m.cfg.AI.Command) != "" {
 				aiHint = " · i AI (quit to return)"
 			}
-			b.WriteString(styleHelp.Render("  enter send · l later · e edit · s spell · p preview · a attach · D remove attach" + aiHint + " · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard"))
+			b.WriteString(styleHelp.Render(fmt.Sprintf("  %s send · l later · e edit · s spell · p preview · a attach · D remove attach%s · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard", sendKey, aiHint)))
 		}
 	}
 	return b.String()

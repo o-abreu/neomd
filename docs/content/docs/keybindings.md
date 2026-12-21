@@ -159,7 +159,7 @@ To update both the help overlay and this document at once, edit that file and ru
 | `p  (pre-send)` | preview email in $BROWSER (images rendered, same as recipient sees) |
 | `e  (pre-send)` | re-open editor to edit body |
 | `i  (pre-send)` | AI handoff — write draft to temp file, spawn [ai].command (default `claude`; quit the tool to return to neomd, edits round-trip back) |
-| `enter  (pre-send)` | confirm and send |
+| `enter  (pre-send)` | confirm and send (configurable via [ui].send_key, e.g. "alt+enter") |
 | `1-9  (reader)` | download attachment N to ~/Downloads and open with xdg-open |
 | `space+1-0  (reader)` | open link 1-10 in $BROWSER (0 = 10th link) |
 | `space+l11-99  (reader)` | open link 11-99 in $BROWSER (e.g. space+l26 for [26]) |

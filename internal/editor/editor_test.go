@@ -372,3 +372,83 @@ func TestPreludeFromFirst(t *testing.T) {
 		t.Errorf("no-from prelude should start with to: %q", got)
 	}
 }
+
+func TestParseHeadersStrict(t *testing.T) {
+	t.Run("empty header value without trailing space is stripped cleanly", func(t *testing.T) {
+		raw := "# [neomd: to: alice@example.com]\n# [neomd: cc:]\n# [neomd: bcc: ]\n# [neomd: subject: Hi]\n\nHello\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 0 {
+			t.Fatalf("unexpected invalid lines: %+v", p.InvalidLines)
+		}
+		if p.To != "alice@example.com" || p.CC != "" || p.BCC != "" || p.Subject != "Hi" {
+			t.Errorf("parsed = %+v", p)
+		}
+		if strings.Contains(p.Body, "neomd:") {
+			t.Errorf("header leaked into body: %q", p.Body)
+		}
+	})
+
+	t.Run("multiple cc lines are comma-joined", func(t *testing.T) {
+		raw := "# [neomd: to: a@x.com]\n# [neomd: cc: b@x.com]\n# [neomd: cc: c@x.com]\n# [neomd: subject: Hi]\n\nBody\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 0 {
+			t.Fatalf("unexpected invalid lines: %+v", p.InvalidLines)
+		}
+		if p.CC != "b@x.com, c@x.com" {
+			t.Errorf("CC = %q, want %q", p.CC, "b@x.com, c@x.com")
+		}
+	})
+
+	t.Run("unknown key and missing bracket recorded in InvalidLines and stripped from body", func(t *testing.T) {
+		raw := "# [neomd: to: a@x.com]\n# [neomd: ccc: b@x.com]\n# [neomd: bcc: c@x.com\n# [neomd: subject: Hi]\n\nReal body\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 2 {
+			t.Fatalf("InvalidLines = %+v, want 2 entries", p.InvalidLines)
+		}
+		if !strings.Contains(p.InvalidLines[0].Reason, `unknown header "ccc"`) {
+			t.Errorf("first error = %+v", p.InvalidLines[0])
+		}
+		if !strings.Contains(p.InvalidLines[1].Reason, "missing closing ']'") {
+			t.Errorf("second error = %+v", p.InvalidLines[1])
+		}
+		if strings.Contains(p.Body, "ccc:") || strings.Contains(p.Body, "c@x.com") {
+			t.Errorf("invalid header line leaked into body: %q", p.Body)
+		}
+		if !strings.Contains(p.Body, "Real body") {
+			t.Errorf("body lost: %q", p.Body)
+		}
+	})
+
+	t.Run("neomd-like line inside email body is ignored", func(t *testing.T) {
+		raw := "# [neomd: to: real@example.com]\n# [neomd: subject: Docs]\n\nHere is an example:\n```markdown\n# [neomd: to: fake@example.com]\n# [neomd: typo: x]\n```\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 0 {
+			t.Fatalf("body code block must not trigger invalid headers: %+v", p.InvalidLines)
+		}
+		if p.To != "real@example.com" {
+			t.Errorf("body code block overwrote To: %q", p.To)
+		}
+		if !strings.Contains(p.Body, "# [neomd: to: fake@example.com]") {
+			t.Errorf("body code block was stripped: %q", p.Body)
+		}
+	})
+
+	t.Run("duplicate from or subject flagged", func(t *testing.T) {
+		raw := "# [neomd: from: a@x.com]\n# [neomd: from: b@x.com]\n# [neomd: to: c@x.com]\n# [neomd: subject: One]\n# [neomd: subject: Two]\n\nBody\n"
+		p := ParseHeadersStrict(raw)
+		if len(p.InvalidLines) != 2 {
+			t.Fatalf("InvalidLines = %+v, want 2", p.InvalidLines)
+		}
+	})
+}
+
+func TestReplyAndForwardPreludeWithBCC(t *testing.T) {
+	rep := ReplyPreludeWithBCC("a@x.com", "c@x.com", "archive@x.com", "Re: Hi", "Me <me@x.com>", "Alice", time.Time{}, "hello")
+	if !strings.Contains(rep, "# [neomd: bcc: archive@x.com]\n") {
+		t.Errorf("ReplyPreludeWithBCC missing bcc line:\n%s", rep)
+	}
+	fwd := ForwardPreludeWithBCC("archive@x.com", "Hi", "Me <me@x.com>", "Alice", "2026-01-01", "me@x.com", "hello")
+	if !strings.Contains(fwd, "# [neomd: bcc: archive@x.com]\n") {
+		t.Errorf("ForwardPreludeWithBCC missing bcc line:\n%s", fwd)
+	}
+}

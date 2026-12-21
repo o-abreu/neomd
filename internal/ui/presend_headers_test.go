@@ -1,0 +1,261 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/sspaeti/neomd/internal/config"
+	"github.com/sspaeti/neomd/internal/editor"
+	"github.com/sspaeti/neomd/internal/imap"
+)
+
+func TestValidateAddressField(t *testing.T) {
+	valid := []struct {
+		name     string
+		value    string
+		required bool
+	}{
+		{"bare", "alice@example.com", true},
+		{"display name with umlauts", "Simon Späti <simon@ssp.sh>", true},
+		{"unquoted dot in display name", "Dr. Hans Müller <h.mueller@uni-zh.ch>", true},
+		{"quoted comma in display name", `"Späti, Simon" <simon@ssp.sh>, bob@example.com`, true},
+		{"multiple addresses", "a@x.io, Bob <b@x.io>, c@y.org", true},
+		{"trailing comma ignored", "a@x.io, ", true},
+		{"empty optional cc", "", false},
+	}
+	for _, tt := range valid {
+		if err := validateAddressField("To", tt.value, tt.required); err != "" {
+			t.Errorf("%s: validateAddressField(%q) = %q, want empty", tt.name, tt.value, err)
+		}
+	}
+
+	invalid := []struct {
+		name     string
+		value    string
+		required bool
+	}{
+		{"empty required to", "", true},
+		{"whitespace required to", "   ", true},
+		{"only comma", ",", true},
+		{"plain words no at", "some email", true},
+		{"missing domain dot", "alice@gmail", true},
+		{"missing local part", "@example.com", true},
+		{"missing domain", "alice@", true},
+		{"missing comma between two addresses", "a@b.com c@d.com", true},
+		{"unclosed angle bracket", "Bob <bob@example.com", true},
+		{"trailing text after angle bracket", "Bob <bob@example.com> extra", true},
+		{"unclosed quote", `"Späti, Simon <simon@ssp.sh>`, true},
+		{"double dot in domain", "alice@example..com", true},
+		{"second entry invalid", "alice@example.com, notanemail", false},
+		{"control char", "alice@example.com\r\nBcc: evil@x.com", true},
+	}
+	for _, tt := range invalid {
+		if err := validateAddressField("To", tt.value, tt.required); err == "" {
+			t.Errorf("%s: validateAddressField(%q) unexpectedly accepted", tt.name, tt.value)
+		}
+	}
+}
+
+func TestPresendValidation_BlocksSendAndPreservesDraftForReEdit(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "simon@ssp.sh", From: "Simon Späti <simon@ssp.sh>", SMTP: "127.0.0.1:1"},
+			{Name: "Work", User: "work@company.example", From: "Work <work@company.example>", SMTP: "127.0.0.1:1"},
+		},
+		Folders: config.FoldersConfig{Sent: "Sent"},
+	}
+
+	t.Run("malformed header blocks send and round-trips back into editor prelude", func(t *testing.T) {
+		m := Model{
+			cfg:            cfg,
+			accounts:       cfg.ActiveAccounts(),
+			openEmail:      &imap.Email{UID: 7, Folder: "INBOX", MessageID: "<m1@x.com>"},
+			pendingIsReply: true,
+			width:          100,
+		}
+		raw := "# [neomd: from: Simon Späti <simon@ssp.sh>]\n" +
+			"# [neomd: to: alice@example.com]\n" +
+			"# [neomd: ccc: bob@example.com]\n" +
+			"# [neomd: subject: Re: Hello]\n\n" +
+			"Important email body that must not be lost.\n"
+
+		mm, _ := m.Update(parseEditorDone(raw, false, "", "", "", "", ""))
+		m = mm.(Model)
+		if m.state != statePresend {
+			t.Fatalf("state = %v, want statePresend", m.state)
+		}
+		if !m.isError || !strings.Contains(m.status, "Cannot send") {
+			t.Errorf("expected red error status, got isError=%v status=%q", m.isError, m.status)
+		}
+		view := m.viewPresend()
+		if !strings.Contains(view, "Invalid header") || !strings.Contains(view, "ccc") {
+			t.Errorf("pre-send view should highlight malformed header:\n%s", view)
+		}
+
+		// Pressing enter (send) must be blocked — stays on pre-send, draft intact.
+		mm, cmd := m.Update(pressEnter())
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend || m.pendingSend == nil {
+			t.Fatalf("send must be blocked on invalid header: state=%v cmd=%v pendingSend=%v", m.state, cmd, m.pendingSend)
+		}
+
+		// Pressing l (send-later) must also be blocked.
+		mm, cmd = m.Update(key("l"))
+		m = mm.(Model)
+		if cmd != nil || m.sendLaterActive || m.state != statePresend {
+			t.Fatalf("send-later must be blocked on invalid header: active=%v state=%v", m.sendLaterActive, m.state)
+		}
+
+		// Re-opening editor prelude must preserve the exact typo line and full body.
+		reopenPrelude := m.presendPrelude(m.pendingSend)
+		if !strings.Contains(reopenPrelude, "# [neomd: ccc: bob@example.com]\n") {
+			t.Errorf("re-edit prelude lost malformed header line:\n%s", reopenPrelude)
+		}
+		if !strings.Contains(m.pendingSend.body, "Important email body that must not be lost.") {
+			t.Errorf("body lost: %q", m.pendingSend.body)
+		}
+		if strings.Contains(m.pendingSend.body, "ccc:") {
+			t.Errorf("malformed header leaked into body: %q", m.pendingSend.body)
+		}
+		if !m.pendingIsReply || m.pendingSend.replyToUID != 7 {
+			t.Errorf("reply tracking lost across validation error")
+		}
+
+		// Fixing ccc -> cc clears the error and allows sending.
+		fixed := strings.Replace(reopenPrelude+m.pendingSend.body, "# [neomd: ccc: bob@example.com]", "# [neomd: cc: bob@example.com]", 1)
+		mm, _ = m.Update(parseEditorDone(fixed, false, "", "", "", "", ""))
+		m = mm.(Model)
+		if m.isError || m.validatePendingSend(m.pendingSend).HasErrors() {
+			t.Fatalf("fixed draft still has errors: status=%q val=%+v", m.status, m.validatePendingSend(m.pendingSend))
+		}
+		if m.pendingSend.cc != "bob@example.com" {
+			t.Errorf("fixed Cc = %q, want bob@example.com", m.pendingSend.cc)
+		}
+	})
+
+	t.Run("invalid To address blocks send", func(t *testing.T) {
+		m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+		raw := "# [neomd: to: some email]\n# [neomd: subject: Hi]\n\nBody text\n"
+		mm, _ := m.Update(parseEditorDone(raw, false, "", "", "", "", ""))
+		m = mm.(Model)
+		if !m.validatePendingSend(m.pendingSend).HasErrors() {
+			t.Fatal("expected To validation error for 'some email'")
+		}
+		mm, cmd := m.Update(pressEnter())
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend {
+			t.Fatalf("send must be blocked for invalid To: state=%v cmd=%v", m.state, cmd)
+		}
+		if !strings.Contains(m.viewPresend(), "some email") {
+			t.Errorf("pre-send view should show invalid To value:\n%s", m.viewPresend())
+		}
+	})
+
+	t.Run("unknown edited From blocks send and ctrl+f recovers", func(t *testing.T) {
+		m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+		raw := "# [neomd: from: typo@wrong.example]\n# [neomd: to: alice@example.com]\n# [neomd: subject: Hi]\n\nBody\n"
+		mm, _ := m.Update(parseEditorDone(raw, false, "", "", "", "", ""))
+		m = mm.(Model)
+		if m.pendingSend.invalidFrom != "typo@wrong.example" {
+			t.Fatalf("invalidFrom = %q, want typo@wrong.example", m.pendingSend.invalidFrom)
+		}
+		mm, cmd := m.Update(pressEnter())
+		m = mm.(Model)
+		if cmd != nil || m.state != statePresend {
+			t.Fatal("send must be blocked when edited From is unrecognized")
+		}
+		// Re-edit prelude keeps the typed From so user can fix the typo.
+		if !strings.Contains(m.presendPrelude(m.pendingSend), "# [neomd: from: typo@wrong.example]") {
+			t.Errorf("re-edit prelude lost invalid From:\n%s", m.presendPrelude(m.pendingSend))
+		}
+		// Or cycling with ctrl+f recovers cleanly to a configured From.
+		mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+		m = mm.(Model)
+		if m.pendingSend.invalidFrom != "" || m.validatePendingSend(m.pendingSend).HasErrors() {
+			t.Errorf("ctrl+f should clear invalidFrom error, got %+v", m.validatePendingSend(m.pendingSend))
+		}
+	})
+}
+
+func TestEditorHeaderEdits_DeleteCCAndAutoBCC(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "simon@ssp.sh", From: "Simon Späti <simon@ssp.sh>"},
+		},
+		AutoBCC: "simon.spaeti@gmail.com",
+		Folders: config.FoldersConfig{Sent: "Sent"},
+	}
+	m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+
+	// Simulate user deleting both the cc and bcc (auto_bcc) lines in Neovim.
+	raw := "# [neomd: from: Simon Späti <simon@ssp.sh>]\n" +
+		"# [neomd: to: alice@example.com]\n" +
+		"# [neomd: subject: Re: Neue Mieterin in den Büros]\n\n" +
+		"Hello Alice\n"
+	mm, _ := m.Update(parseEditorDone(raw, false, "alice@example.com", "old-cc@example.com", "simon.spaeti@gmail.com", "Simon Späti <simon@ssp.sh>", "Re: Neue Mieterin in den Büros"))
+	m = mm.(Model)
+	if m.pendingSend == nil {
+		t.Fatal("expected pendingSend")
+	}
+	if m.pendingSend.cc != "" {
+		t.Errorf("deleted cc was restored to %q", m.pendingSend.cc)
+	}
+	if m.pendingSend.bcc != "" {
+		t.Errorf("deleted bcc/auto_bcc was restored to %q", m.pendingSend.bcc)
+	}
+}
+
+func TestAIHandoff_FallbackWhenHeadersStripped(t *testing.T) {
+	// If an AI tool strips every `# [neomd: ...]` line, keep previous headers.
+	msg := parseEditorDone("Polished body text.\n", true, "a@x.com", "c@x.com", "b@x.com", "me@x.com", "Hi")
+	if msg.to != "a@x.com" || msg.cc != "c@x.com" || msg.bcc != "b@x.com" || msg.subject != "Hi" {
+		t.Errorf("AI handoff without headers lost fallback: %+v", msg)
+	}
+	// If headers ARE present (e.g. AI deleted cc line), respect the edit.
+	withHeaders := "# [neomd: to: a@x.com]\n# [neomd: subject: Hi]\n\nPolished body text.\n"
+	msg2 := parseEditorDone(withHeaders, true, "a@x.com", "c@x.com", "b@x.com", "me@x.com", "Hi")
+	if msg2.cc != "" || msg2.bcc != "" {
+		t.Errorf("AI handoff with headers should honor deleted cc/bcc, got %+v", msg2)
+	}
+}
+
+func TestPresend_ConfigurableSendKey(t *testing.T) {
+	addr, rec := startFakeSMTP(t)
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "simon@ssp.sh", Password: "pw", From: "Simon Späti <simon@ssp.sh>", SMTP: addr},
+		},
+		UI:      config.UIConfig{SendKey: "alt+enter"},
+		Folders: config.FoldersConfig{Sent: "Sent"},
+	}
+	m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100}
+	content := editor.Prelude("alice@example.com", "", "", "Simon Späti <simon@ssp.sh>", "Safe send", "") + "Hello!\n"
+	mm, _ := m.Update(parseEditorDone(content, false, "", "", "", "", ""))
+	m = mm.(Model)
+	if m.state != statePresend {
+		t.Fatalf("state = %v, want statePresend", m.state)
+	}
+
+	// Footer hint must reflect alt+enter, not enter.
+	view := m.viewPresend()
+	if !strings.Contains(view, "alt+enter send") {
+		t.Errorf("viewPresend footer should advertise configured send_key:\n%s", view)
+	}
+
+	// Plain Enter must NOT send!
+	mm, cmd := m.Update(pressEnter())
+	m = mm.(Model)
+	if cmd != nil || m.state != statePresend || m.pendingSend == nil {
+		t.Fatalf("plain Enter sent email when send_key=alt+enter: state=%v cmd=%v", m.state, cmd)
+	}
+
+	// Alt+Enter MUST send!
+	mm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	m = mm.(Model)
+	findSendDone(t, runCmds(t, cmd))
+	_, _, rcpt, _ := rec.snapshot()
+	if len(rcpt) != 1 || rcpt[0] != "alice@example.com" {
+		t.Errorf("RCPT = %v, want [alice@example.com]", rcpt)
+	}
+}

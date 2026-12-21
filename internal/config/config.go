@@ -384,6 +384,107 @@ type UIConfig struct {
 	DraftBackupCount      int             `toml:"draft_backup_count"`      // rolling compose backups in ~/.cache/neomd/drafts/ (default 20, -1 = disabled)
 	MarkAsReadAfterSecs   int             `toml:"mark_as_read_after_secs"` // seconds in reader before marking as read (0 = immediate, default 7)
 	InstantFolderSwitch   *bool           `toml:"instant_folder_switch"`   // show the last-seen list at once and refresh behind it (default true)
+	SendKey               string          `toml:"send_key"`                // pre-send key that confirms and sends (default "enter"; e.g. "alt+enter", "S", "ctrl+s")
+}
+
+// SendKeyOrDefault returns the normalized Bubble Tea key string that confirms
+// sending on the pre-send screen (default "enter").
+func (u UIConfig) SendKeyOrDefault() string {
+	if k := normalizeSendKey(u.SendKey); k != "" {
+		return k
+	}
+	return "enter"
+}
+
+// normalizeSendKey canonicalizes modifier/special key casing to match Bubble
+// Tea's KeyMsg.String() output while preserving case on single-letter keys
+// (e.g. "S" stays "S", "Alt+Enter" → "alt+enter", "Ctrl+S" → "ctrl+s").
+func normalizeSendKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	switch {
+	case low == "enter" || low == "return":
+		return "enter"
+	case low == "alt+enter" || low == "alt+return":
+		return "alt+enter"
+	case strings.HasPrefix(low, "ctrl+"):
+		return low
+	case strings.HasPrefix(low, "alt+"):
+		// Preserve case after "alt+" only for single uppercase letters? Bubble Tea
+		// emits "alt+a" / "alt+S" matching the rune; keep the suffix as typed
+		// unless it's a named key.
+		rest := s[4:]
+		if len([]rune(rest)) == 1 {
+			return "alt+" + rest
+		}
+		return low
+	case len(low) >= 2 && low[0] == 'f':
+		if n, err := strconv.Atoi(low[1:]); err == nil && n >= 1 && n <= 20 {
+			return low
+		}
+	}
+	return s
+}
+
+// presendReservedKeys lists keys that already have fixed actions on the
+// pre-send screen (or globally) and cannot be used as ui.send_key.
+var presendReservedKeys = map[string]bool{
+	"ctrl+f": true,
+	"ctrl+b": true,
+	"ctrl+c": true,
+	"a":      true,
+	"D":      true,
+	"e":      true,
+	"s":      true,
+	"i":      true,
+	"d":      true,
+	"l":      true,
+	"x":      true,
+	"p":      true,
+	"esc":    true,
+	"?":      true,
+}
+
+// validateSendKey checks [ui].send_key at config load. Empty is valid
+// (defaults to "enter").
+func validateSendKey(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	k := normalizeSendKey(raw)
+	if k == "ctrl+enter" || k == "ctrl+return" {
+		return fmt.Errorf(`ui.send_key %q is not supported by Bubble Tea v1 (terminals cannot reliably distinguish Ctrl+Enter from Enter) — use "alt+enter", "S", or "ctrl+s" instead`, raw)
+	}
+	if presendReservedKeys[k] {
+		return fmt.Errorf("ui.send_key %q conflicts with an existing pre-send keybinding", raw)
+	}
+	switch {
+	case k == "enter" || k == "alt+enter":
+		return nil
+	case strings.HasPrefix(k, "ctrl+") && len(k) == 6 && k[5] >= 'a' && k[5] <= 'z':
+		// ctrl+m is enter and ctrl+i is tab in terminal C0 control codes.
+		if k == "ctrl+m" || k == "ctrl+i" || k == "ctrl+h" {
+			return fmt.Errorf("ui.send_key %q aliases a standard terminal control key — use %q, \"alt+enter\", \"S\", or \"ctrl+s\" instead", raw, "enter")
+		}
+		return nil
+	case strings.HasPrefix(k, "alt+"):
+		rest := k[4:]
+		if rs := []rune(rest); len(rs) == 1 && rs[0] > ' ' && rs[0] != 127 {
+			return nil
+		}
+	case len(k) >= 2 && k[0] == 'f':
+		if n, err := strconv.Atoi(k[1:]); err == nil && n >= 1 && n <= 20 {
+			return nil
+		}
+	default:
+		if rs := []rune(k); len(rs) == 1 && rs[0] > ' ' && rs[0] != 127 {
+			return nil
+		}
+	}
+	return fmt.Errorf(`ui.send_key %q is not a valid key (examples: "enter", "alt+enter", "S", "ctrl+s")`, raw)
 }
 
 // DraftBackups returns the max number of rolling draft backups (default 20, -1 = disabled).
@@ -1070,6 +1171,9 @@ func (cfg *Config) validate() error {
 	}
 	if cfg.UI.MarkAsReadAfterSecs < 0 {
 		return fmt.Errorf("ui.mark_as_read_after_secs must be >= 0, got %d", cfg.UI.MarkAsReadAfterSecs)
+	}
+	if err := validateSendKey(cfg.UI.SendKey); err != nil {
+		return err
 	}
 	return nil
 }
