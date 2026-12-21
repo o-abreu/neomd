@@ -5,6 +5,7 @@ import (
 	"net/mail"
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/sspaeti/neomd/internal/editor"
 )
 
@@ -251,4 +252,30 @@ func injectInvalidHeadersIntoPrelude(prelude string, invalid []editor.InvalidHea
 		b.WriteString("\n")
 	}
 	return prelude[:idx+1] + b.String() + prelude[idx+1:]
+}
+
+// formatPresendStatus cleans up multi-line SMTP error text (including escaped
+// `\n` from Go's net/textproto errors) and wraps it cleanly to the terminal
+// width (capped at 100 columns for readability on wide terminals).
+func formatPresendStatus(msg string, isErr bool, termWidth int) string {
+	cleaned := strings.ReplaceAll(msg, `\n`, " ")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	prefix := "  "
+	st := styleStatus
+	if isErr {
+		prefix = "  ✗ "
+		st = styleError
+	}
+	w := termWidth - 2
+	if w <= 0 || w > 100 {
+		if termWidth > 0 && termWidth-2 < 100 {
+			w = termWidth - 2
+		} else {
+			w = 100
+		}
+	}
+	if w < 20 {
+		w = 20
+	}
+	return lipgloss.NewStyle().Inherit(st).Width(w).Render(prefix + cleaned)
 }

@@ -3238,18 +3238,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sendDoneMsg:
 		m.loading = false
+		if msg.err != nil {
+			// Keep the user on pre-send with their full draft, attachments,
+			// and reply tracking intact so an SMTP rejection (e.g. 550
+			// unknown recipient) is impossible to miss and one `e` away from
+			// fixing. Only clear requeue when no pre-send draft is held
+			// (e.g. emoji reaction failure).
+			if m.pendingSend != nil {
+				m.state = statePresend
+				m.status = "Send failed: " + msg.err.Error()
+			} else {
+				m.status = "Send failed: " + msg.err.Error()
+				m.requeue = requeueRef{} // original queued copy stays valid
+			}
+			m.isError = true
+			return m, nil
+		}
+		// SMTP succeeded — now finalize the compose session.
+		if m.pendingSend != nil {
+			m.harvestTypedRecipients(m.pendingSend.to, m.pendingSend.cc, m.pendingSend.bcc)
+		}
+		m.attachments = nil
+		m.pendingSend = nil
+		m.pendingIsReply = false
+		if m.cfg != nil && m.cfg.Folders.Sent != "" {
+			delete(m.folderCache, cacheKey(m.activeAccountName(), m.cfg.Folders.Sent))
+		}
 		// Sent instead of rescheduled: the queued original is superseded too.
 		var requeueCleanup tea.Cmd
-		if msg.err == nil && m.requeue.uid != 0 {
+		if m.requeue.uid != 0 {
 			r := m.requeue
 			m.requeue = requeueRef{}
 			requeueCleanup = m.cleanupRequeuedCmd(r)
 		}
-		if msg.err != nil {
-			m.status = msg.err.Error()
-			m.isError = true
-			m.requeue = requeueRef{} // original queued copy stays valid
-		} else if msg.warning != "" {
+		if msg.warning != "" {
 			m.status = msg.warning
 			m.isError = true // show in red so user notices
 			m.state = stateInbox
@@ -3401,9 +3423,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.status = "Send later error: " + msg.err.Error()
 			m.isError = true
-			m.requeue = requeueRef{} // original queued copy stays valid
+			if m.pendingSend != nil {
+				m.state = statePresend
+			} else {
+				m.requeue = requeueRef{} // original queued copy stays valid
+			}
 			return m, nil
 		}
+		if m.pendingSend != nil {
+			m.harvestTypedRecipients(m.pendingSend.to, m.pendingSend.cc, m.pendingSend.bcc)
+		}
+		m.attachments = nil
+		m.pendingSend = nil
+		m.pendingIsReply = false
+		if m.cfg != nil && m.cfg.Folders.Scheduled != "" {
+			delete(m.folderCache, cacheKey(m.activeAccountName(), m.cfg.Folders.Scheduled))
+		}
+		m.state = stateInbox
 		m.status = fmt.Sprintf("Scheduled for %s — delivered by the headless daemon (gc to review, delete to cancel).", msg.at.Format("Mon 2006-01-02 15:04"))
 		m.isError = false
 		// Replacement stored — now (and only now) remove the superseded copy.
@@ -4028,7 +4064,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.state = statePresend
 		if v := m.validatePendingSend(m.pendingSend); v.HasErrors() {
-			m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+			m.status = "Cannot send: " + v.Summary()
 			m.isError = true
 		} else if len(skippedAttach) > 0 {
 			m.status = fmt.Sprintf("⚠ Skipped %d invalid attachment path(s) (not a regular file): %s", len(skippedAttach), strings.Join(skippedAttach, ", "))
@@ -4060,7 +4096,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// to type "?" verbatim (To/CC/BCC/Subject fields). Other states either
 		// use single-letter command keys (Inbox, Reading, Presend, Reaction)
 		// or are dismissed by any key (Welcome) — safe to intercept there.
-		if msg.String() == "?" && m.state != stateCompose {
+		if msg.String() == "?" && m.state != stateCompose && !(m.state == statePresend && m.loading) {
 			if m.state == stateHelp {
 				m.state = m.prevState
 			} else {
@@ -6370,7 +6406,7 @@ func (m Model) updateCompose(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.compose.extraVisible = false
 			m.state = statePresend
 			if v := m.validatePendingSend(m.pendingSend); v.HasErrors() {
-				m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+				m.status = "Cannot send: " + v.Summary()
 				m.isError = true
 			} else {
 				m.status = ""
@@ -6389,6 +6425,12 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	ps := m.pendingSend
 	if ps == nil {
 		m.state = stateInbox
+		return m, nil
+	}
+	if m.loading {
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
 		return m, nil
 	}
 	if m.pendingDiscard {
@@ -6443,15 +6485,12 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.sendLaterActive = false
 			m.loading = true
-			m.state = stateInbox
+			m.status = "Scheduling…"
+			m.isError = false
 			from := m.presendFrom()
 			smtpAcct := m.presendSMTPAccount()
-			attachments := m.attachments
+			attachments := append([]string(nil), m.attachments...)
 			includeHTMLSig, cleanBody := markHTMLSignaturePosition(ps.body)
-			m.attachments = nil
-			m.pendingSend = nil
-			m.pendingIsReply = false
-			m.harvestTypedRecipients(ps.to, ps.cc, ps.bcc)
 			return m, tea.Batch(m.spinner.Tick, m.scheduleSendCmd(smtpAcct, from, ps.to, ps.cc, ps.bcc, ps.subject, cleanBody, attachments, includeHTMLSig, ps.inReplyTo, ps.references, at))
 		}
 		var cmd tea.Cmd
@@ -6460,24 +6499,23 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.String() == m.sendKey() {
 		if v := m.validatePendingSend(ps); v.HasErrors() {
-			m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+			m.status = "Cannot send: " + v.Summary()
 			m.isError = true
 			return m, nil
 		}
+		// Stay on statePresend with pendingSend/attachments/reply tracking
+		// intact until sendDoneMsg succeeds — if SMTP rejects a recipient
+		// (e.g. 550), the error stays visible in red right here and the user
+		// can press `e` to fix and resend without losing the email.
 		m.loading = true
-		m.state = stateInbox
+		m.status = "Sending…"
+		m.isError = false
 		from := m.presendFrom()
 		smtpAcct := m.presendSMTPAccount()
-		attachments := m.attachments
+		attachments := append([]string(nil), m.attachments...)
 		replyUID, replyFolder := ps.replyToUID, ps.replyToFolder
 		// Extract [html-signature] marker from body now (right before sending)
 		includeHTMLSig, cleanBody := extractHTMLSignatureMarker(ps.body)
-		m.attachments = nil
-		m.pendingSend = nil
-		m.pendingIsReply = false
-		// Harvest user-typed "Name <addr>" recipients so the name persists in
-		// the contacts cache (autocomplete + search) without a contacts file.
-		m.harvestTypedRecipients(ps.to, ps.cc, ps.bcc)
 		// Route to Listmonk if the To address matches a configured trigger.
 		if m.cfg.ListmonkEnabled() {
 			triggers := m.listmonkTriggers()
@@ -6499,7 +6537,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.presendFromI = (m.presendFromI + 1) % len(froms)
 			}
 			if v := m.validatePendingSend(ps); v.HasErrors() {
-				m.status = "Cannot send: " + v.Summary() + " · press e to edit"
+				m.status = "Cannot send: " + v.Summary()
 				m.isError = true
 			} else {
 				m.status = ""
@@ -6566,7 +6604,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Send later: prompt for a delivery time. The message is queued in
 		// the Scheduled folder and delivered by the headless daemon.
 		if v := m.validatePendingSend(ps); v.HasErrors() {
-			m.status = "Cannot schedule: " + v.Summary() + " · press e to edit"
+			m.status = "Cannot schedule: " + v.Summary()
 			m.isError = true
 			return m, nil
 		}
@@ -6607,9 +6645,8 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.beginDiscardConfirm()
 		return m, nil
 	}
-	if m.status != "" {
+	if m.status != "" && !m.isError {
 		m.status = ""
-		m.isError = false
 	}
 	return m, nil
 }
@@ -7649,27 +7686,43 @@ func (m Model) viewPresend() string {
 		b.WriteString("\n")
 	}
 	sendKey := m.sendKey()
-	if m.aiPromptActive {
+	presendHints := func() string {
+		if v.HasErrors() {
+			return styleHelp.Render("  e edit · ctrl+b cc/bcc · ctrl+f from · d draft · esc cancel · x discard")
+		}
+		if isListmonk {
+			return styleHelp.Render(fmt.Sprintf("  %s schedule campaign · e edit · p preview · ctrl+f from · d draft · esc cancel · x discard", sendKey))
+		}
+		aiHint := ""
+		if strings.TrimSpace(m.cfg.AI.Command) != "" {
+			aiHint = " · i AI (quit to return)"
+		}
+		if m.isError && m.status != "" {
+			return styleHelp.Render(fmt.Sprintf("  e edit · ctrl+b cc/bcc · d draft · %s retry send · l later · esc cancel · x discard", sendKey))
+		}
+		return styleHelp.Render(fmt.Sprintf("  %s send · l later · e edit · s spell · p preview · a attach · D remove attach%s · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard", sendKey, aiHint))
+	}
+	if m.loading {
+		label := m.status
+		if label == "" {
+			label = "Sending…"
+		}
+		b.WriteString(fmt.Sprintf("  %s %s", m.spinner.View(), label))
+	} else if m.aiPromptActive {
 		// One-line instruction prompt active — replaces the help footer
 		// until the user submits (Enter) or cancels (Esc).
 		b.WriteString(styleInputLabel.Render("AI prompt:") + " " + m.aiPromptInput.View())
 	} else if m.sendLaterActive {
 		b.WriteString(styleInputLabel.Render("Send at:") + " " + m.sendLaterInput.View() +
 			styleHelp.Render("  · enter schedule · esc cancel"))
-	} else if m.status != "" {
+	} else if m.pendingDiscard {
 		b.WriteString(statusBar(m.status, m.isError))
+	} else if m.status != "" {
+		b.WriteString(formatPresendStatus(m.status, m.isError, m.width) + "\n\n" + presendHints())
 	} else if v.HasErrors() {
-		b.WriteString(statusBar("Cannot send: fix header error(s) above · e edit · ctrl+b cc/bcc · d draft · esc discard", true))
+		b.WriteString(formatPresendStatus("Cannot send: fix header error(s) above", true, m.width) + "\n\n" + presendHints())
 	} else {
-		if isListmonk {
-			b.WriteString(styleHelp.Render(fmt.Sprintf("  %s schedule campaign · e edit · p preview · ctrl+f from · d draft · esc cancel · x discard", sendKey)))
-		} else {
-			aiHint := ""
-			if strings.TrimSpace(m.cfg.AI.Command) != "" {
-				aiHint = " · i AI (quit to return)"
-			}
-			b.WriteString(styleHelp.Render(fmt.Sprintf("  %s send · l later · e edit · s spell · p preview · a attach · D remove attach%s · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard", sendKey, aiHint)))
-		}
+		b.WriteString(presendHints())
 	}
 	return b.String()
 }

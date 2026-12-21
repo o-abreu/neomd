@@ -357,3 +357,105 @@ func TestNeovimViewHeader_IncludesCCAndBCC(t *testing.T) {
 		t.Errorf("empty Cc/Bcc should be omitted:\n%s", gotMin)
 	}
 }
+
+// When SMTP fails (e.g. 550 rejected recipient like noemailexists@example.com),
+// neomd must NOT jump to Inbox and drop pendingSend: the user stays on pre-send
+// with the red error banner and their full draft, attachments, and reply
+// tracking intact so they can press `e` to fix and resend. On success, state
+// moves to Inbox and the Sent folder cache is invalidated.
+func TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "neomd.demo@ssp.sh", From: "Neomd Demo <neomd.demo@ssp.sh>", SMTP: "127.0.0.1:1"},
+		},
+		Folders: config.FoldersConfig{Sent: "Sent"},
+	}
+	m := Model{
+		cfg:            cfg,
+		accounts:       cfg.ActiveAccounts(),
+		inbox:          newInboxList(100, 20, "Sent", "Drafts"),
+		openEmail:      &imap.Email{UID: 11, Folder: "INBOX", MessageID: "<m11@x.com>"},
+		pendingIsReply: true,
+		attachments:    []string{"/tmp/report.pdf"},
+		folderCache: map[string]folderSnapshot{
+			cacheKey("Personal", "Sent"): {emails: []imap.Email{{UID: 1, Subject: "Old"}}},
+		},
+		width: 100,
+	}
+	raw := "# [neomd: from: Neomd Demo <neomd.demo@ssp.sh>]\n" +
+		"# [neomd: to: simon@sspaeti.com]\n" +
+		"# [neomd: cc: noemailexists@example.com]\n" +
+		"# [neomd: bcc: simon@sspaeti.com]\n" +
+		"# [neomd: subject: testing this2]\n\n" +
+		"does it work?\n"
+	mm, _ := m.Update(parseEditorDone(raw, false, "", "", "", "", ""))
+	m = mm.(Model)
+	// Restore attachment after editorDoneMsg replaced from [attach] lines.
+	m.attachments = []string{"/tmp/report.pdf"}
+
+	// Press send: stays on statePresend with loading spinner and intact draft.
+	mm, cmd := m.Update(pressEnter())
+	m = mm.(Model)
+	if cmd == nil {
+		t.Fatal("expected send command")
+	}
+	if m.state != statePresend || !m.loading {
+		t.Fatalf("during send: state=%v loading=%v, want statePresend + loading", m.state, m.loading)
+	}
+	if m.pendingSend == nil || len(m.attachments) != 1 || !m.pendingIsReply {
+		t.Fatalf("draft wiped prematurely while send in flight: ps=%v attach=%v reply=%v", m.pendingSend, m.attachments, m.pendingIsReply)
+	}
+	if !strings.Contains(m.viewPresend(), "Sending") {
+		t.Errorf("pre-send view should show Sending spinner:\n%s", m.viewPresend())
+	}
+
+	// Simulate SMTP 550 rejection returning via sendDoneMsg.
+	mm, _ = m.Update(sendDoneMsg{err: errTest})
+	m = mm.(Model)
+	if m.state != statePresend || m.loading {
+		t.Fatalf("after SMTP error: state=%v loading=%v, want statePresend + not loading", m.state, m.loading)
+	}
+	if !m.isError || !strings.Contains(m.status, "Send failed") || !strings.Contains(m.status, errTest.Error()) {
+		t.Errorf("expected red Send failed banner, got isError=%v status=%q", m.isError, m.status)
+	}
+	if m.pendingSend == nil || m.pendingSend.body != "does it work?" || len(m.attachments) != 1 || !m.pendingIsReply {
+		t.Fatalf("draft/attachments/reply lost after SMTP error: ps=%+v attach=%v reply=%v", m.pendingSend, m.attachments, m.pendingIsReply)
+	}
+
+	// Stray keypress on pre-send must not wipe the red SMTP error, and the
+	// view must render the action hints (e edit, d draft) on their own line
+	// below the wrapped error so long SMTP messages never clip them.
+	mm, _ = m.Update(key("j"))
+	m = mm.(Model)
+	if !m.isError || !strings.Contains(m.status, "Send failed") {
+		t.Errorf("stray keypress cleared SMTP error: isError=%v status=%q", m.isError, m.status)
+	}
+	errView := m.viewPresend()
+	if !strings.Contains(errView, "e edit") || !strings.Contains(errView, "d draft") {
+		t.Errorf("pre-send error view must show e edit and d draft hints on a separate line:\n%s", errView)
+	}
+	// Verify long SMTP error with literal \n wraps cleanly onto multiple lines
+	// with the action hints below it.
+	m.status = `Send failed: SMTP RCPT TO noemailexists@example.com: 451 "Unroutable recipient address: noemailexists@example.com - Could not find\nany mailserver for recipient domain example.com."`
+	wrappedView := m.viewPresend()
+	if strings.Contains(wrappedView, `\n`) {
+		t.Errorf("escaped \\n should be cleaned up before wrapping:\n%s", wrappedView)
+	}
+	lines := strings.Split(strings.TrimRight(wrappedView, "\n"), "\n")
+	if last := lines[len(lines)-1]; !strings.Contains(last, "e edit") || !strings.Contains(last, "d draft") {
+		t.Errorf("last line should hold action hints, got %q", last)
+	}
+
+	// Now simulate a successful retry: transitions to Inbox, clears draft, invalidates Sent cache.
+	mm, _ = m.Update(sendDoneMsg{replyToUID: 11, replyToFolder: "INBOX"})
+	m = mm.(Model)
+	if m.state != stateInbox || m.pendingSend != nil || m.attachments != nil || m.pendingIsReply {
+		t.Fatalf("after success: state=%v ps=%v attach=%v reply=%v", m.state, m.pendingSend, m.attachments, m.pendingIsReply)
+	}
+	if m.isError || m.status != "Sent!" {
+		t.Errorf("expected Sent!, got isError=%v status=%q", m.isError, m.status)
+	}
+	if _, cached := m.folderCache[cacheKey("Personal", "Sent")]; cached {
+		t.Error("Sent folder cache should be invalidated after successful send")
+	}
+}

@@ -236,6 +236,16 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   load (unsupported by Bubble Tea v1) with a message suggesting `"alt+enter"`;
   conflicting pre-send bindings are also rejected. Tests: `TestValidateSendKey`,
   `TestLoad_SendKey`, `TestPresend_ConfigurableSendKey`.
+- **Send/schedule stays on pre-send until completion** — pressing send or
+  scheduling on `statePresend` keeps `statePresend`, `pendingSend`, `attachments`,
+  `pendingIsReply` and `requeue` intact with `m.loading = true` (`Sending…` /
+  `Scheduling…` spinner in footer) until `sendDoneMsg`/`scheduleDoneMsg` arrives.
+  On SMTP/schedule failure (`msg.err != nil`), the user stays on `statePresend`
+  with a persistent red error banner (`Send failed: … · press e to edit`) and
+  their full draft intact (never jumped to Inbox or wiped by the next keypress).
+  On success, the draft clears, the `Sent`/`Scheduled` folder cache entry is
+  invalidated, and state returns to Inbox. Test:
+  `TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft`.
 - **MIME structure by content** (`BuildMessage` in `internal/smtp/sender.go`):
   no attachments → `multipart/alternative`; file attachments → `mixed > alternative`;
   inline images → `related > (alternative + image parts with Content-ID)`; both →
