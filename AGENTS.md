@@ -238,14 +238,19 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   `TestLoad_SendKey`, `TestPresend_ConfigurableSendKey`.
 - **Send/schedule stays on pre-send until completion** — pressing send or
   scheduling on `statePresend` keeps `statePresend`, `pendingSend`, `attachments`,
-  `pendingIsReply` and `requeue` intact with `m.loading = true` (`Sending…` /
-  `Scheduling…` spinner in footer) until `sendDoneMsg`/`scheduleDoneMsg` arrives.
-  On SMTP/schedule failure (`msg.err != nil`), the user stays on `statePresend`
-  with a persistent red error banner (`Send failed: … · press e to edit`) and
-  their full draft intact (never jumped to Inbox or wiped by the next keypress).
-  On success, the draft clears, the `Sent`/`Scheduled` folder cache entry is
-  invalidated, and state returns to Inbox. Test:
-  `TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft`.
+  `pendingIsReply` and `requeue` intact with a dedicated `m.sending = true` flag
+  (isolated from `m.loading` so background `errMsg`/`emailsLoadedMsg`/etc. cannot
+  re-enable keys and cause a double send) until `sendDoneMsg`/`scheduleDoneMsg`
+  arrives. Emoji reactions tag `sendDoneMsg{isReaction: true}` so a reaction
+  finishing never wipes an open pre-send draft or changes `m.state`. SMTP
+  connections enforce dial and I/O deadlines (`smtpDialTimeout`/`smtpIOTimeout`
+  in `internal/smtp/sender.go`) so a stalled server cannot wedge `Sending…`. On
+  failure, the user stays on `statePresend` with a wrapped red error banner and
+  action hints on a separate line below (`formatPresendStatus`). On success, the
+  draft clears, the `Sent`/`Scheduled` folder cache entry is invalidated, and
+  state returns to Inbox. Tests: `TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft`,
+  `TestPresend_ReactionFinishingDoesNotWipeOpenDraft`,
+  `TestSendRaw_TimeoutOnUnresponsiveServer`.
 - **MIME structure by content** (`BuildMessage` in `internal/smtp/sender.go`):
   no attachments → `multipart/alternative`; file attachments → `mixed > alternative`;
   inline images → `related > (alternative + image parts with Content-ID)`; both →

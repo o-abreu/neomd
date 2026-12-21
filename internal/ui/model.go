@@ -76,6 +76,7 @@ type (
 		info          string // non-error informational message (e.g. Listmonk success)
 		replyToUID    uint32 // set \Answered on this email after send
 		replyToFolder string
+		isReaction    bool // true for emoji reactions (ctrl+e): never touch pre-send draft/state
 	}
 	screenDoneMsg     struct{ err error }
 	autoScreenDoneMsg struct {
@@ -656,6 +657,7 @@ type Model struct {
 	width      int
 	height     int
 	loading    bool
+	sending    bool // true only while a pre-send send or send-later is in flight (isolated from m.loading)
 	refreshing bool // background re-fetch of the visible folder in flight (header shows ↻)
 	// Load more: j/d/ctrl+d on the last row fetches the next inbox_count
 	// older emails of the folder (FetchMoreHeaders) and appends them.
@@ -1554,13 +1556,13 @@ func (m Model) sendReactionCmd(smtpAcct config.AccountConfig, from, to, subject,
 			references,
 		)
 		if err != nil {
-			return sendDoneMsg{err: fmt.Errorf("build reaction: %w", err)}
+			return sendDoneMsg{err: fmt.Errorf("build reaction: %w", err), isReaction: true}
 		}
 
 		// Send via SMTP
 		toAddrs := []string{extractEmailAddr(to)}
 		if err := smtp.SendRaw(cfg, toAddrs, raw); err != nil {
-			return sendDoneMsg{err: err}
+			return sendDoneMsg{err: err, isReaction: true}
 		}
 
 		// Save copy to Sent folder (non-fatal if it fails)
@@ -1569,6 +1571,7 @@ func (m Model) sendReactionCmd(smtpAcct config.AccountConfig, from, to, subject,
 				warning:       "Sent, but failed to save to Sent folder: " + saveErr.Error(),
 				replyToUID:    originalEmail.UID,
 				replyToFolder: originalEmail.Folder,
+				isReaction:    true,
 			}
 		}
 
@@ -1577,7 +1580,7 @@ func (m Model) sendReactionCmd(smtpAcct config.AccountConfig, from, to, subject,
 			_ = replyCli.MarkAnswered(nil, originalEmail.Folder, originalEmail.UID)
 		}
 
-		return sendDoneMsg{replyToUID: originalEmail.UID, replyToFolder: originalEmail.Folder}
+		return sendDoneMsg{replyToUID: originalEmail.UID, replyToFolder: originalEmail.Folder, isReaction: true}
 	}
 }
 
@@ -3237,13 +3240,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case sendDoneMsg:
-		m.loading = false
+		// Emoji reactions run in the background from inbox/reader and must
+		// never disturb an open compose/pre-send draft or change m.state.
+		if msg.isReaction {
+			m.loading = false
+			if msg.err == nil && m.cfg != nil && m.cfg.Folders.Sent != "" {
+				delete(m.folderCache, cacheKey(m.activeAccountName(), m.cfg.Folders.Sent))
+			}
+			if m.state != statePresend && m.state != stateCompose {
+				if msg.err != nil {
+					m.status = "Reaction failed: " + msg.err.Error()
+					m.isError = true
+				} else if msg.warning != "" {
+					m.status = msg.warning
+					m.isError = true
+				} else {
+					m.status = "Sent!"
+					m.isError = false
+				}
+			}
+			if msg.err == nil && msg.replyToUID > 0 {
+				m.setAnsweredLocal(msg.replyToFolder, msg.replyToUID)
+				return m, m.applyFilter()
+			}
+			return m, nil
+		}
+
+		m.sending = false
 		if msg.err != nil {
 			// Keep the user on pre-send with their full draft, attachments,
 			// and reply tracking intact so an SMTP rejection (e.g. 550
 			// unknown recipient) is impossible to miss and one `e` away from
-			// fixing. Only clear requeue when no pre-send draft is held
-			// (e.g. emoji reaction failure).
+			// fixing. Only clear requeue when no pre-send draft is held.
 			if m.pendingSend != nil {
 				m.state = statePresend
 				m.status = "Send failed: " + msg.err.Error()
@@ -3419,7 +3447,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case scheduleDoneMsg:
-		m.loading = false
+		m.sending = false
 		if msg.err != nil {
 			m.status = "Send later error: " + msg.err.Error()
 			m.isError = true
@@ -4096,7 +4124,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// to type "?" verbatim (To/CC/BCC/Subject fields). Other states either
 		// use single-letter command keys (Inbox, Reading, Presend, Reaction)
 		// or are dismissed by any key (Welcome) — safe to intercept there.
-		if msg.String() == "?" && m.state != stateCompose && !(m.state == statePresend && m.loading) {
+		if msg.String() == "?" && m.state != stateCompose && !(m.state == statePresend && m.sending) {
 			if m.state == stateHelp {
 				m.state = m.prevState
 			} else {
@@ -6427,7 +6455,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.state = stateInbox
 		return m, nil
 	}
-	if m.loading {
+	if m.sending {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
@@ -6484,7 +6512,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.sendLaterActive = false
-			m.loading = true
+			m.sending = true
 			m.status = "Scheduling…"
 			m.isError = false
 			from := m.presendFrom()
@@ -6507,7 +6535,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// intact until sendDoneMsg succeeds — if SMTP rejects a recipient
 		// (e.g. 550), the error stays visible in red right here and the user
 		// can press `e` to fix and resend without losing the email.
-		m.loading = true
+		m.sending = true
 		m.status = "Sending…"
 		m.isError = false
 		from := m.presendFrom()
@@ -7702,10 +7730,10 @@ func (m Model) viewPresend() string {
 		}
 		return styleHelp.Render(fmt.Sprintf("  %s send · l later · e edit · s spell · p preview · a attach · D remove attach%s · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard", sendKey, aiHint))
 	}
-	if m.loading {
-		label := m.status
-		if label == "" {
-			label = "Sending…"
+	if m.sending {
+		label := "Sending…"
+		if m.status == "Scheduling…" {
+			label = m.status
 		}
 		b.WriteString(fmt.Sprintf("  %s %s", m.spinner.View(), label))
 	} else if m.aiPromptActive {

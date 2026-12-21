@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
@@ -200,20 +201,31 @@ func sendSTARTTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, f
 	return err
 }
 
+// SMTP timeouts prevent a stalled server or dropped connection from wedging
+// the TUI's pre-send "Sending…" state indefinitely. Package vars so tests can
+// shorten them.
+var (
+	smtpDialTimeout = 15 * time.Second
+	smtpIOTimeout   = 60 * time.Second
+)
+
 // sendTLS sends via implicit TLS (port 465 / SMTPS).
 func sendTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	conn, err := tls.Dial("tcp", addr, tlsCfg)
+	dialer := &net.Dialer{Timeout: smtpDialTimeout}
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
 	if err != nil {
 		if mailtls.ShouldRetryInsecureLocalhost(cfg.Host, cfg.TLSCertFile, err) {
-			conn, err = tls.Dial("tcp", addr, mailtls.InsecureLocalhostConfig(cfg.Host))
+			conn, err = tls.DialWithDialer(dialer, "tcp", addr, mailtls.InsecureLocalhostConfig(cfg.Host))
 		}
 		if err != nil {
 			return fmt.Errorf("TLS dial %s: %w", addr, err)
 		}
 	}
+	_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
 
 	c, err := smtp.NewClient(conn, cfg.Host)
 	if err != nil {
+		conn.Close()
 		return fmt.Errorf("SMTP new client: %w", err)
 	}
 	defer c.Close()
@@ -240,8 +252,14 @@ func sendTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, from s
 }
 
 func sendSTARTTLSWithConfig(addr, host string, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	c, err := smtp.Dial(addr)
+	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
 	if err != nil {
+		return fmt.Errorf("SMTP dial %s: %w", addr, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
 		return fmt.Errorf("SMTP dial %s: %w", addr, err)
 	}
 	defer c.Close()

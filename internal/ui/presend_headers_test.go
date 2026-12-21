@@ -393,14 +393,14 @@ func TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft(t *testing.T) {
 	// Restore attachment after editorDoneMsg replaced from [attach] lines.
 	m.attachments = []string{"/tmp/report.pdf"}
 
-	// Press send: stays on statePresend with loading spinner and intact draft.
+	// Press send: stays on statePresend with dedicated sending flag and intact draft.
 	mm, cmd := m.Update(pressEnter())
 	m = mm.(Model)
 	if cmd == nil {
 		t.Fatal("expected send command")
 	}
-	if m.state != statePresend || !m.loading {
-		t.Fatalf("during send: state=%v loading=%v, want statePresend + loading", m.state, m.loading)
+	if m.state != statePresend || !m.sending {
+		t.Fatalf("during send: state=%v sending=%v, want statePresend + sending", m.state, m.sending)
 	}
 	if m.pendingSend == nil || len(m.attachments) != 1 || !m.pendingIsReply {
 		t.Fatalf("draft wiped prematurely while send in flight: ps=%v attach=%v reply=%v", m.pendingSend, m.attachments, m.pendingIsReply)
@@ -409,11 +409,25 @@ func TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft(t *testing.T) {
 		t.Errorf("pre-send view should show Sending spinner:\n%s", m.viewPresend())
 	}
 
+	// Background messages (errMsg, emailsLoadedMsg, autoScreenDoneMsg) clear
+	// m.loading, NOT m.sending — pressing send again mid-flight must NOT fire a
+	// second send command.
+	mm, _ = m.Update(errMsg{err: errTest})
+	m = mm.(Model)
+	if !m.sending {
+		t.Fatal("errMsg cleared m.sending mid-send")
+	}
+	mm, cmd2 := m.Update(pressEnter())
+	m = mm.(Model)
+	if cmd2 != nil {
+		t.Fatal("second send command fired after background errMsg arrived mid-send")
+	}
+
 	// Simulate SMTP 550 rejection returning via sendDoneMsg.
 	mm, _ = m.Update(sendDoneMsg{err: errTest})
 	m = mm.(Model)
-	if m.state != statePresend || m.loading {
-		t.Fatalf("after SMTP error: state=%v loading=%v, want statePresend + not loading", m.state, m.loading)
+	if m.state != statePresend || m.sending {
+		t.Fatalf("after SMTP error: state=%v sending=%v, want statePresend + not sending", m.state, m.sending)
 	}
 	if !m.isError || !strings.Contains(m.status, "Send failed") || !strings.Contains(m.status, errTest.Error()) {
 		t.Errorf("expected red Send failed banner, got isError=%v status=%q", m.isError, m.status)
@@ -457,5 +471,44 @@ func TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft(t *testing.T) {
 	}
 	if _, cached := m.folderCache[cacheKey("Personal", "Sent")]; cached {
 		t.Error("Sent folder cache should be invalidated after successful send")
+	}
+}
+
+// An emoji reaction finishing (success or failure) while the user has moved on
+// to compose/pre-send a new email must never wipe pendingSend, clear attachments,
+// clobber m.sending, or yank the user back to Inbox.
+func TestPresend_ReactionFinishingDoesNotWipeOpenDraft(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{
+			{Name: "Personal", User: "simon@ssp.sh", From: "Simon Späti <simon@ssp.sh>", SMTP: "127.0.0.1:1"},
+		},
+		Folders: config.FoldersConfig{Sent: "Sent"},
+	}
+	m := Model{
+		cfg:         cfg,
+		accounts:    cfg.ActiveAccounts(),
+		inbox:       newInboxList(100, 20, "Sent", "Drafts"),
+		state:       statePresend,
+		attachments: []string{"/tmp/offer.pdf"},
+		pendingSend: &pendingSendData{
+			to:      "alice@example.com",
+			subject: "New draft",
+			body:    "Important draft body",
+		},
+		width: 100,
+	}
+
+	// Reaction succeeds while user is on pre-send.
+	mm, _ := m.Update(sendDoneMsg{isReaction: true, replyToUID: 5, replyToFolder: "INBOX"})
+	m = mm.(Model)
+	if m.state != statePresend || m.pendingSend == nil || m.pendingSend.body != "Important draft body" || len(m.attachments) != 1 {
+		t.Fatalf("reaction success clobbered open pre-send draft: state=%v ps=%+v attach=%v", m.state, m.pendingSend, m.attachments)
+	}
+
+	// Reaction fails while user is on pre-send: must not overwrite pre-send status/error.
+	mm, _ = m.Update(sendDoneMsg{isReaction: true, err: errTest})
+	m = mm.(Model)
+	if m.state != statePresend || m.pendingSend == nil || m.status != "" || m.isError {
+		t.Fatalf("reaction error leaked onto unrelated pre-send draft: state=%v status=%q isError=%v", m.state, m.status, m.isError)
 	}
 }
