@@ -43,7 +43,29 @@ func tempDir() string {
 	return dir
 }
 
-var neomdHeaderRe = regexp.MustCompile(`^# \[neomd: (\w+): (.*)\]$`)
+var neomdHeaderRe = regexp.MustCompile(`(?i)^#\s*\[neomd:\s*([a-zA-Z]+)\s*:\s*(.*?)\s*\]$`)
+
+// InvalidHeaderLine records a malformed or unrecognized `# [neomd:...` header
+// line at the top of a compose buffer. Kept so the UI can flag it in red on
+// pre-send and re-inject it verbatim when the user presses `e` to fix it.
+type InvalidHeaderLine struct {
+	Line   string
+	Reason string
+}
+
+// ParsedHeaders is the structured result of scanning the leading `# [neomd: ...]`
+// header block of a compose buffer.
+type ParsedHeaders struct {
+	To, CC, BCC, From, Subject string
+	Body                       string
+	InvalidLines               []InvalidHeaderLine
+	HasAnyHeader               bool
+	HasFrom                    bool
+	HasTo                      bool
+	HasCC                      bool
+	HasBCC                     bool
+	HasSubject                 bool
+}
 
 // Compose writes prelude to a temp .md file, opens $EDITOR, waits for it
 // to close, reads and returns the file contents.
@@ -98,16 +120,19 @@ func View(content string) (*exec.Cmd, string, error) {
 // Prelude builds the header shown at the top of a new compose buffer.
 // cc, bcc, and from may be empty. If signature is non-empty it is appended
 // after a blank line separator.
+// From comes first (matching the pre-send screen); ParseHeaders is
+// order-independent, so the order only affects what the user sees.
 func Prelude(to, cc, bcc, from, subject, signature string) string {
-	s := fmt.Sprintf("# [neomd: to: %s]\n", to)
+	s := ""
+	if from != "" {
+		s += fmt.Sprintf("# [neomd: from: %s]\n", from)
+	}
+	s += fmt.Sprintf("# [neomd: to: %s]\n", to)
 	if cc != "" {
 		s += fmt.Sprintf("# [neomd: cc: %s]\n", cc)
 	}
 	if bcc != "" {
 		s += fmt.Sprintf("# [neomd: bcc: %s]\n", bcc)
-	}
-	if from != "" {
-		s += fmt.Sprintf("# [neomd: from: %s]\n", from)
 	}
 	s += fmt.Sprintf("# [neomd: subject: %s]\n\n", subject)
 	if signature != "" {
@@ -130,16 +155,29 @@ func buildQuotedReply(originalFrom string, originalDate time.Time, originalBody 
 
 // ReplyPrelude builds a quote block for replies. cc and from may be empty.
 func ReplyPrelude(to, cc, subject, from, originalFrom string, originalDate time.Time, originalBody string) string {
-	return Prelude(to, cc, "", from, subject, "") + buildQuotedReply(originalFrom, originalDate, originalBody)
+	return ReplyPreludeWithBCC(to, cc, "", subject, from, originalFrom, originalDate, originalBody)
+}
+
+// ReplyPreludeWithBCC builds a quote block for replies, including an optional
+// initial bcc line (e.g. from auto_bcc) so the user can see or remove it in
+// the editor.
+func ReplyPreludeWithBCC(to, cc, bcc, subject, from, originalFrom string, originalDate time.Time, originalBody string) string {
+	return Prelude(to, cc, bcc, from, subject, "") + buildQuotedReply(originalFrom, originalDate, originalBody)
 }
 
 // ForwardPrelude builds a quoted forward block. The To field is left empty for
 // the user to fill in.
 func ForwardPrelude(subject, from, originalFrom, originalDate, originalTo, originalBody string) string {
+	return ForwardPreludeWithBCC("", subject, from, originalFrom, originalDate, originalTo, originalBody)
+}
+
+// ForwardPreludeWithBCC builds a quoted forward block with an optional initial
+// bcc line (e.g. from auto_bcc).
+func ForwardPreludeWithBCC(bcc, subject, from, originalFrom, originalDate, originalTo, originalBody string) string {
 	if !strings.HasPrefix(strings.ToLower(subject), "fwd:") {
 		subject = "Fwd: " + subject
 	}
-	s := Prelude("", "", "", from, subject, "")
+	s := Prelude("", "", bcc, from, subject, "")
 	s += "---------- Forwarded message ----------\n"
 	s += fmt.Sprintf("From: %s\n", originalFrom)
 	s += fmt.Sprintf("Date: %s\n", originalDate)
@@ -161,28 +199,139 @@ func ReactionBody(emoji, fromName, originalFrom string, originalDate time.Time, 
 // returns the extracted to, cc, bcc, from, subject values and the remaining body
 // (with header lines stripped). Any field not found is returned as "".
 func ParseHeaders(raw string) (to, cc, bcc, from, subject, body string) {
+	p := ParseHeadersStrict(raw)
+	return p.To, p.CC, p.BCC, p.From, p.Subject, p.Body
+}
+
+// ParseHeadersStrict scans the leading header block of a compose buffer for
+// `# [neomd: key: value]` lines. Scanning stops at the first body line (any
+// non-blank line that is neither a neomd header attempt nor an `[attach]`
+// line), so `# [neomd: ...]` examples inside quoted replies or code blocks are
+// never misinterpreted as headers.
+//
+// Multiple `to`, `cc`, or `bcc` lines are comma-joined so duplicating a line in
+// vim adds recipients instead of silently overwriting. Malformed or unknown
+// `# [neomd:...` lines are recorded in InvalidLines and stripped from Body so
+// they never leak into outgoing mail while remaining recoverable on re-edit.
+func ParseHeadersStrict(raw string) ParsedHeaders {
 	lines := splitLines(raw)
+	var res ParsedHeaders
 	var kept []string
+	inHeader := true
+	inFence := false
+
+	joinAddr := func(cur, add string) string {
+		if add == "" {
+			return cur
+		}
+		if cur == "" {
+			return add
+		}
+		return cur + ", " + add
+	}
+
 	for _, line := range lines {
-		if m := neomdHeaderRe.FindStringSubmatch(strings.TrimRight(line, "\r")); m != nil {
-			switch strings.ToLower(m[1]) {
-			case "to":
-				to = strings.TrimSpace(m[2])
-			case "cc":
-				cc = strings.TrimSpace(m[2])
-			case "bcc":
-				bcc = strings.TrimSpace(m[2])
-			case "from":
-				from = strings.TrimSpace(m[2])
-			case "subject":
-				subject = strings.TrimSpace(m[2])
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if !inHeader {
+			// Track fenced code blocks and skip quoted replies so examples of
+			// `# [neomd: ...]` inside code or quotes stay intact in the body.
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				inFence = !inFence
+				kept = append(kept, line)
+				continue
 			}
+			if !inFence && !strings.HasPrefix(trimmed, ">") && isNeomdHeaderAttempt(trimmed) {
+				res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+					Line:   trimmed,
+					Reason: "header must be at the top of the file (move above the body)",
+				})
+				continue
+			}
+			kept = append(kept, line)
 			continue
 		}
+		if trimmed == "" {
+			kept = append(kept, line)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "# [attach] ") || strings.HasPrefix(trimmed, "[attach] ") {
+			kept = append(kept, line)
+			continue
+		}
+		if isNeomdHeaderAttempt(trimmed) {
+			if m := neomdHeaderRe.FindStringSubmatch(trimmed); m != nil {
+				key := strings.ToLower(m[1])
+				val := strings.TrimSpace(m[2])
+				switch key {
+				case "to":
+					res.To = joinAddr(res.To, val)
+					res.HasTo = true
+					res.HasAnyHeader = true
+				case "cc":
+					res.CC = joinAddr(res.CC, val)
+					res.HasCC = true
+					res.HasAnyHeader = true
+				case "bcc":
+					res.BCC = joinAddr(res.BCC, val)
+					res.HasBCC = true
+					res.HasAnyHeader = true
+				case "from":
+					if res.HasFrom && res.From != "" && val != "" {
+						res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+							Line:   trimmed,
+							Reason: "duplicate from header",
+						})
+					} else {
+						res.From = val
+						res.HasFrom = true
+						res.HasAnyHeader = true
+					}
+				case "subject":
+					if res.HasSubject && res.Subject != "" && val != "" {
+						res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+							Line:   trimmed,
+							Reason: "duplicate subject header",
+						})
+					} else {
+						res.Subject = val
+						res.HasSubject = true
+						res.HasAnyHeader = true
+					}
+				default:
+					res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+						Line:   trimmed,
+						Reason: fmt.Sprintf("unknown header %q (expected from, to, cc, bcc, or subject)", key),
+					})
+				}
+				continue
+			}
+			reason := "malformed header (expected # [neomd: key: value])"
+			if !strings.HasSuffix(trimmed, "]") {
+				reason = "malformed header: missing closing ']'"
+			}
+			res.InvalidLines = append(res.InvalidLines, InvalidHeaderLine{
+				Line:   trimmed,
+				Reason: reason,
+			})
+			continue
+		}
+		inHeader = false
 		kept = append(kept, line)
 	}
-	body = strings.Join(kept, "\n")
-	return
+	res.Body = strings.Join(kept, "\n")
+	return res
+}
+
+// isNeomdHeaderAttempt reports whether a trimmed line in the leading header
+// block looks like an attempted `# [neomd: ...]` header (including common typos
+// like missing space after `#` or missing colon after `neomd`).
+func isNeomdHeaderAttempt(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "#") {
+		return false
+	}
+	rest := strings.TrimLeft(trimmed[1:], " \t")
+	low := strings.ToLower(rest)
+	return strings.HasPrefix(low, "[neomd:") || strings.HasPrefix(low, "[neomd ") || low == "[neomd]"
 }
 
 func quoteLines(body string) string {

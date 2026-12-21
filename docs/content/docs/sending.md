@@ -240,7 +240,7 @@ After saving and closing the editor, neomd shows a review screen before sending 
 
 | Key | Action |
 |-----|--------|
-| `enter` | send |
+| `enter` | send (configurable via `[ui].send_key`, e.g. `send_key = "alt+enter"`) |
 | `l` | send later — schedule delivery via the headless daemon (see [Send Later](#send-later)) |
 | `p` | preview in `$BROWSER` — renders through the same pipeline as sending, with inline images visible |
 | `a` | attach file via yazi |
@@ -250,6 +250,23 @@ After saving and closing the editor, neomd shows a review screen before sending 
 | `s` | re-open editor with nvim spell-check on, cursor on first error |
 | `i` | hand off to an external AI tool (see [AI Handoff](#ai-handoff) below) |
 | `esc` | cancel |
+
+**Preventing accidental sends (`[ui].send_key`):** Because `enter` also confirms fields in the compose/Cc/Bcc form, you can bind sending on pre-send to a different key in `config.toml`:
+
+```toml
+[ui]
+send_key = "alt+enter"   # default: "enter" (also supports e.g. "S", "ctrl+s", "f5")
+```
+
+Note: `ctrl+enter` is rejected at startup because Bubble Tea v1 cannot reliably distinguish Ctrl+Enter from Enter across terminals — use `alt+enter` instead.
+
+### Editing Headers in Neovim & Validation
+
+The `# [neomd: ...]` header block at the top of the compose buffer is the source of truth across compose, replies, forwards, drafts, and re-edits:
+
+- **Edit or add** `to`, `cc`, `bcc`, `from`, or `subject` directly in Neovim (including adding `# [neomd: cc: ...]` / `# [neomd: bcc: ...]` on replies and forwards, or duplicating a `cc:` line to add more recipients).
+- **Delete** a `# [neomd: cc: ...]` or `# [neomd: bcc: ...]` line (or clear its value) to remove it. When `auto_bcc` is configured, it is pre-populated in the initial prelude — delete that line if you want to skip `auto_bcc` for a single email.
+- **Validation on pre-send:** If a header line is misspelled or malformed (e.g. `# [neomd: ccc: ...]` or missing `]`), an email address is invalid, `To:` is empty, or an edited `From:` does not match any configured account/`[[senders]]` alias, neomd still opens the pre-send screen with the draft intact, highlights the problem in red, and blocks sending and send-later (`l`) until fixed. Press `e` to reopen Neovim with the exact typo line preserved, `ctrl+b` to edit Cc/Bcc, or `ctrl+f` to pick a valid `From:`.
 
 Press `p` to see exactly what the recipient will see — the email is rendered through the same goldmark Markdown-to-HTML pipeline used for sending. Local image paths from `[attach]` lines are converted to `file://` URLs so the browser displays them inline.
 
