@@ -244,13 +244,22 @@ that conversation; "the test was too strict" is not a decision an agent makes al
   arrives. Emoji reactions tag `sendDoneMsg{isReaction: true}` so a reaction
   finishing never wipes an open pre-send draft or changes `m.state`. SMTP
   connections enforce dial and I/O deadlines (`smtpDialTimeout`/`smtpIOTimeout`
-  in `internal/smtp/sender.go`) so a stalled server cannot wedge `Sending…`. On
+  in `internal/smtp/sender.go`) so a stalled server cannot wedge `Sending…`.
+  `smtpIOTimeout` is a **stall** timeout, never a total budget: `writeDataBody`
+  refreshes it before DATA, before every `smtpDataChunk` and before the final
+  reply (2×), and `dialSMTP` caps the socket send buffer (`smtpWriteBuffer`,
+  1 MB) so progress is real — a large attachment on a slow uplink must still
+  send. A data-phase error closes the raw TCP conn so tls close_notify cannot
+  add 5 s to the failure. Footer text while sending comes from `m.sendingLabel`,
+  not `m.status` (background messages may overwrite the latter). On
   failure, the user stays on `statePresend` with a wrapped red error banner and
   action hints on a separate line below (`formatPresendStatus`). On success, the
   draft clears, the `Sent`/`Scheduled` folder cache entry is invalidated, and
   state returns to Inbox. Tests: `TestPresend_SMTPFailureStaysOnPresendAndPreservesDraft`,
   `TestPresend_ReactionFinishingDoesNotWipeOpenDraft`,
-  `TestSendRaw_TimeoutOnUnresponsiveServer`.
+  `TestSendRaw_TimeoutOnUnresponsiveServer`,
+  `TestSendRaw_SlowUploadOfLargeMessageDoesNotTimeOut`,
+  `TestPresend_SendingLabelSurvivesBackgroundStatus`.
 - **MIME structure by content** (`BuildMessage` in `internal/smtp/sender.go`):
   no attachments → `multipart/alternative`; file attachments → `mixed > alternative`;
   inline images → `related > (alternative + image parts with Content-ID)`; both →

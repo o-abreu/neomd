@@ -653,6 +653,11 @@ type Model struct {
 	notifier    *notify.Notifier
 	notifyState *notify.State
 
+	// sendingLabel is the pre-send footer text while sending ("Sending…" or
+	// "Scheduling…"); kept apart from m.status, which background messages
+	// (errMsg, …) may overwrite mid-send.
+	sendingLabel string
+
 	state      viewState
 	width      int
 	height     int
@@ -6513,6 +6518,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.sendLaterActive = false
 			m.sending = true
+			m.sendingLabel = "Scheduling…"
 			m.status = "Scheduling…"
 			m.isError = false
 			from := m.presendFrom()
@@ -6536,6 +6542,7 @@ func (m Model) updatePresend(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// (e.g. 550), the error stays visible in red right here and the user
 		// can press `e` to fix and resend without losing the email.
 		m.sending = true
+		m.sendingLabel = "Sending…"
 		m.status = "Sending…"
 		m.isError = false
 		from := m.presendFrom()
@@ -7731,9 +7738,9 @@ func (m Model) viewPresend() string {
 		return styleHelp.Render(fmt.Sprintf("  %s send · l later · e edit · s spell · p preview · a attach · D remove attach%s · ctrl+f from · ctrl+b cc/bcc · d draft · esc cancel · x discard", sendKey, aiHint))
 	}
 	if m.sending {
-		label := "Sending…"
-		if m.status == "Scheduling…" {
-			label = m.status
+		label := m.sendingLabel
+		if label == "" {
+			label = "Sending…"
 		}
 		b.WriteString(fmt.Sprintf("  %s %s", m.spinner.View(), label))
 	} else if m.aiPromptActive {

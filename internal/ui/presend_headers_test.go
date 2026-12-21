@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -510,5 +511,23 @@ func TestPresend_ReactionFinishingDoesNotWipeOpenDraft(t *testing.T) {
 	m = mm.(Model)
 	if m.state != statePresend || m.pendingSend == nil || m.status != "" || m.isError {
 		t.Fatalf("reaction error leaked onto unrelated pre-send draft: state=%v status=%q isError=%v", m.state, m.status, m.isError)
+	}
+}
+
+// TestPresend_SendingLabelSurvivesBackgroundStatus pins that the pre-send
+// footer keeps saying "Scheduling…" while a send-later is in flight even
+// when a background errMsg overwrites m.status mid-flight.
+func TestPresend_SendingLabelSurvivesBackgroundStatus(t *testing.T) {
+	cfg := &config.Config{
+		Accounts: []config.AccountConfig{{Name: "Personal", User: "simon@ssp.sh", From: "Simon Späti <simon@ssp.sh>"}},
+		Folders:  config.FoldersConfig{Sent: "Sent"},
+	}
+	m := Model{cfg: cfg, accounts: cfg.ActiveAccounts(), width: 100, state: statePresend,
+		pendingSend: &pendingSendData{to: "alice@example.com", subject: "Hi", body: "Hello"},
+		sending:     true, sendingLabel: "Scheduling…", status: "Scheduling…"}
+	mm, _ := m.Update(errMsg{err: errors.New("bg fetch failed")})
+	m = mm.(Model)
+	if view := m.viewPresend(); !strings.Contains(view, "Scheduling…") || strings.Contains(view, "Sending…") {
+		t.Errorf("footer should keep showing Scheduling… during send-later:\n%s", view)
 	}
 }

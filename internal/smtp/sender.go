@@ -204,18 +204,110 @@ func sendSTARTTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, f
 // SMTP timeouts prevent a stalled server or dropped connection from wedging
 // the TUI's pre-send "Sending…" state indefinitely. Package vars so tests can
 // shorten them.
+//
+// smtpIOTimeout is a STALL timeout, not a total budget: it is refreshed
+// before DATA, before every smtpDataChunk of the message body and before the
+// final reply (writeDataBody), so a slow-but-progressing upload of a large
+// attachment on a weak uplink never times out, while a dead connection still
+// fails within smtpIOTimeout.
 var (
 	smtpDialTimeout = 15 * time.Second
 	smtpIOTimeout   = 60 * time.Second
+	smtpDataChunk   = 32 * 1024
+	// smtpWriteBuffer caps the kernel socket send buffer so "write returned"
+	// tracks what actually left the machine. Without it Linux autotunes up to
+	// several MB: the last chunks vanish into the buffer at once and the
+	// final-reply wait would have to cover draining them on a slow uplink.
+	// 1 MB still allows ~80 Mbit/s at 100 ms RTT.
+	smtpWriteBuffer = 1 << 20
 )
+
+// dialSMTP opens the TCP connection with the dial timeout and the capped
+// send buffer (see smtpWriteBuffer).
+func dialSMTP(addr string) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok && smtpWriteBuffer > 0 {
+		_ = tc.SetWriteBuffer(smtpWriteBuffer)
+	}
+	return conn, nil
+}
+
+// dialSMTPTLS dials addr and completes an implicit-TLS handshake within
+// smtpDialTimeout (same semantics as tls.Dial, incl. ServerName from addr).
+// It also returns the raw TCP connection for writeDataBody.
+func dialSMTPTLS(addr string, tlsCfg *tls.Config) (*tls.Conn, net.Conn, error) {
+	raw, err := dialSMTP(addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg := tlsCfg.Clone()
+	if cfg == nil {
+		cfg = &tls.Config{}
+	}
+	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+		if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			cfg.ServerName = h
+		}
+	}
+	conn := tls.Client(raw, cfg)
+	_ = raw.SetDeadline(time.Now().Add(smtpDialTimeout))
+	if err := conn.Handshake(); err != nil {
+		raw.Close()
+		return nil, nil, err
+	}
+	return conn, raw, nil
+}
+
+// writeDataBody issues DATA, streams msg in smtpDataChunk pieces (refreshing
+// conn's deadline before each one) and waits for the server's final reply
+// under a fresh deadline. conn is the raw TCP connection under the SMTP
+// session (deadlines set on it also bound a tls.Conn layered on top).
+//
+// On any error the raw connection is closed right away: after a write
+// timeout, tls.Conn.Close (via the caller's deferred c.Close) would otherwise
+// try to send a close_notify alert into the full socket buffer under its own
+// 5 s deadline, delaying the "Send failed" message for no benefit.
+func writeDataBody(conn net.Conn, c *smtp.Client, msg []byte) (err error) {
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
+	_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+	w, err := c.Data()
+	if err != nil {
+		return fmt.Errorf("SMTP DATA: %w", err)
+	}
+	for rest := msg; len(rest) > 0; {
+		n := smtpDataChunk
+		if n > len(rest) {
+			n = len(rest)
+		}
+		_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+		if _, err := w.Write(rest[:n]); err != nil {
+			return fmt.Errorf("write message: %w", err)
+		}
+		rest = rest[n:]
+	}
+	// Close flushes the buffered tail and waits for the server's 250: the
+	// server may still be draining up to smtpWriteBuffer and then scanning a
+	// big message (spam/virus), so this wait gets twice the stall timeout.
+	_ = conn.SetDeadline(time.Now().Add(2 * smtpIOTimeout))
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("SMTP end of DATA: %w", err)
+	}
+	return nil
+}
 
 // sendTLS sends via implicit TLS (port 465 / SMTPS).
 func sendTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	dialer := &net.Dialer{Timeout: smtpDialTimeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+	conn, raw, err := dialSMTPTLS(addr, tlsCfg)
 	if err != nil {
 		if mailtls.ShouldRetryInsecureLocalhost(cfg.Host, cfg.TLSCertFile, err) {
-			conn, err = tls.DialWithDialer(dialer, "tcp", addr, mailtls.InsecureLocalhostConfig(cfg.Host))
+			conn, raw, err = dialSMTPTLS(addr, mailtls.InsecureLocalhostConfig(cfg.Host))
 		}
 		if err != nil {
 			return fmt.Errorf("TLS dial %s: %w", addr, err)
@@ -241,18 +333,11 @@ func sendTLS(addr string, cfg Config, tlsCfg *tls.Config, auth smtp.Auth, from s
 			return fmt.Errorf("SMTP RCPT TO %s: %w", r, err)
 		}
 	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("SMTP DATA: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("write message: %w", err)
-	}
-	return w.Close()
+	return writeDataBody(raw, c, msg)
 }
 
 func sendSTARTTLSWithConfig(addr, host string, tlsCfg *tls.Config, auth smtp.Auth, from string, to []string, msg []byte) error {
-	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
+	conn, err := dialSMTP(addr)
 	if err != nil {
 		return fmt.Errorf("SMTP dial %s: %w", addr, err)
 	}
@@ -285,14 +370,7 @@ func sendSTARTTLSWithConfig(addr, host string, tlsCfg *tls.Config, auth smtp.Aut
 			return fmt.Errorf("SMTP RCPT TO %s: %w", r, err)
 		}
 	}
-	w, err := c.Data()
-	if err != nil {
-		return fmt.Errorf("SMTP DATA: %w", err)
-	}
-	if _, err := w.Write(msg); err != nil {
-		return fmt.Errorf("write message: %w", err)
-	}
-	return w.Close()
+	return writeDataBody(conn, c, msg)
 }
 
 // BuildMessage constructs a raw MIME message suitable for SMTP DATA or IMAP APPEND.
